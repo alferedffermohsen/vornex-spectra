@@ -7,6 +7,8 @@ from django.contrib.auth import authenticate, login, logout
 from django.core.cache import cache
 from django.http import JsonResponse
 from django.middleware.csrf import get_token
+from django.views.csrf import csrf_failure as django_csrf_failure
+from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_POST
 
@@ -48,6 +50,13 @@ def _record_failed_login(keys):
                 cache.add(key, 1, timeout=LOGIN_RATE_WINDOW_SECONDS)
 
 
+def csrf_failure(request, reason=""):
+    if request.path.startswith("/api/"):
+        return JsonResponse({"error": "csrf_failed"}, status=403)
+    return django_csrf_failure(request, reason=reason)
+
+
+@never_cache
 @ensure_csrf_cookie
 @require_GET
 def auth_session(request):
@@ -82,11 +91,15 @@ def auth_login(request):
     for key in keys:
         cache.delete(key)
     login(request, user)
-    return JsonResponse({"authenticated": True, "username": user.get_username()})
+    # login() rotates Django's CSRF secret; return the new masked token so the
+    # next mutation works even if a separate session refresh is unavailable.
+    return JsonResponse({
+        "authenticated": True, "username": user.get_username(), "csrf_token": get_token(request),
+    })
 
 
 @require_POST
 def auth_logout(request):
     if request.user.is_authenticated:
         logout(request)
-    return JsonResponse({"authenticated": False})
+    return JsonResponse({"authenticated": False, "csrf_token": get_token(request)})

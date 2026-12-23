@@ -90,19 +90,40 @@ STORAGES = {
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-CORS_ALLOWED_ORIGINS = [
-    origin.strip() for origin in os.getenv(
-        "CORS_ALLOWED_ORIGINS", "http://localhost:5173" if DEBUG else ""
-    ).split(",") if origin.strip()
-]
+def _origins(value):
+    return [origin.strip() for origin in value.split(",") if origin.strip()]
+
+
+# Only the known SPECTRA deployment gets these defaults. Other production
+# hosts remain explicitly configured and never inherit a permissive wildcard.
+SPECTRA_API_HOST = "vornex-spectra.ethiodeploy.app"
+SPECTRA_PAGES_ORIGIN = "https://vornex-spectra.pages.dev"
+SPECTRA_PAGES_PREVIEW_ORIGIN = "https://*.vornex-spectra.pages.dev"
+_known_deployment = any(host.rstrip(".").lower() == SPECTRA_API_HOST for host in ALLOWED_HOSTS)
+
+CORS_ALLOWED_ORIGINS = _origins(os.getenv(
+    "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173" if DEBUG else ""
+))
+if _known_deployment and SPECTRA_PAGES_ORIGIN not in CORS_ALLOWED_ORIGINS:
+    CORS_ALLOWED_ORIGINS.append(SPECTRA_PAGES_ORIGIN)
+CORS_ALLOWED_ORIGIN_REGEXES = _origins(os.getenv("CORS_ALLOWED_ORIGIN_REGEXES", ""))
+if _known_deployment:
+    # Cloudflare preview deployments belong to this project, not to all pages.dev.
+    preview_pattern = r"^https://[a-z0-9-]+\.vornex-spectra\.pages\.dev$"
+    if preview_pattern not in CORS_ALLOWED_ORIGIN_REGEXES:
+        CORS_ALLOWED_ORIGIN_REGEXES.append(preview_pattern)
 CORS_ALLOW_CREDENTIALS = True
+CORS_URLS_REGEX = r"^/api(?:/|$)"
 
 _csrf_trusted_origins = os.getenv("CSRF_TRUSTED_ORIGINS", "").strip()
 if DEBUG and not _csrf_trusted_origins:
     _csrf_trusted_origins = "http://localhost:5173,http://127.0.0.1:5173"
-CSRF_TRUSTED_ORIGINS = [
-    origin.strip() for origin in _csrf_trusted_origins.split(",") if origin.strip()
-]
+CSRF_TRUSTED_ORIGINS = _origins(_csrf_trusted_origins)
+if _known_deployment:
+    for origin in (SPECTRA_PAGES_ORIGIN, SPECTRA_PAGES_PREVIEW_ORIGIN):
+        if origin not in CSRF_TRUSTED_ORIGINS:
+            CSRF_TRUSTED_ORIGINS.append(origin)
+CSRF_FAILURE_VIEW = "core.auth_views.csrf_failure"
 
 # Secure browser defaults for non-debug deployments. Cross-origin frontend/API
 # requests require SameSite=None so session and CSRF cookies can be sent.

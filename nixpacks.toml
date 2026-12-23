@@ -27,3 +27,6 @@ aptPkgs = [
   "libxrandr2",
   "libxshmfence1"
 ]
+
+[start]
+cmd = "sh scripts/start_backend.sh"
