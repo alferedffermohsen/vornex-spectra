@@ -30,6 +30,13 @@ A placeholder-only production environment template is provided in .env.productio
 - DJANGO_HSTS_SECONDS: enable progressively only after HTTPS is verified on every relevant hostname. Include subdomains/preload only when every affected subdomain is permanently HTTPS-capable.
 - Gemini API key: server-side secret only. Never place it in frontend variables or source control.
 
+## SPECTRA Cloudflare Pages + EthioDeploy routing
+
+- Cloudflare Pages: set the root directory to `frontend`, build command to `npm ci && npm run build`, and output directory to `dist`. The build copies `public/_worker.js` to the output; it proxies `/api/*` to `https://vornex-spectra.ethiodeploy.app` and serves all other paths from Pages. No separate `VITE_API_BASE_URL` is needed for this project; the known Pages host and its project previews always use same-origin `/api` so session cookies are first-party. An optional Pages server-side variable `SPECTRA_API_ORIGIN` can override the upstream HTTPS origin.
+- EthioDeploy: use repository root as the service root. `nixpacks.toml` and `Procfile` both run `sh scripts/start_backend.sh`; it applies migrations, creates the Django cache table if missing, collects static files, optionally provisions the owner if `SPECTRA_OWNER_USERNAME` and `SPECTRA_OWNER_PASSWORD` are both set, and starts Gunicorn on `0.0.0.0:$PORT`. Set the health check to `/api/health/` (no authentication required). The Python runtime is pinned to 3.12.
+- Backend environment: set `DJANGO_DEBUG=false`, a unique `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS=vornex-spectra.ethiodeploy.app,localhost,127.0.0.1`, and a reachable PostgreSQL `DATABASE_URL`. The known API host automatically permits only the SPECTRA Pages origin and its project previews for CORS/CSRF; other hosts must configure their exact origins explicitly. Do not use `*` with credentialed requests.
+- If `/api/health/` returns 503, check the backend deployment logs and PostgreSQL connectivity first; a platform 503 can occur before Django runs, so neither CORS headers nor login can be returned. The Pages worker returns JSON for upstream 5xx errors; the browser should no longer report a cross-origin CORS failure for the known Pages project. Redeploy both services after changing their configuration or code.
+
 ## Release gates
 
 - [ ] Provision PostgreSQL, apply migrations, and provision the spectra_cache database cache table.

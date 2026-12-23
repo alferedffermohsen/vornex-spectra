@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, lazy, Suspense, type FormEvent, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, lazy, Suspense, type FormEvent, type ChangeEvent } from 'react'
 import { apiFetch } from './api'
 import { notify, type ToastKind } from './ui'
 import './App.css'
@@ -22,12 +22,14 @@ async function readApiJson(response: Response): Promise<any> {
   try {
     return JSON.parse(raw)
   } catch {
+    if (response.status >= 500) throw new Error('سرویس در حال حاضر در دسترس نیست؛ لطفاً کمی بعد دوباره تلاش کن.')
     const type = response.headers.get('content-type') || 'unknown'
     throw new Error(`پاسخ سرور JSON معتبر نیست (HTTP ${response.status}; ${type}).`)
   }
 }
 
 const apiErrorMessage = (code: string | undefined, fallback: string) => ({
+  api_unavailable: 'سرویس در حال حاضر در دسترس نیست؛ لطفاً کمی بعد دوباره تلاش کن.',
   ai_rate_limited: 'محدودیت موقت درخواست‌های Gemini فعال شده؛ کمی بعد دوباره تلاش کن.',
   ai_provider_error: 'سرویس هوش مصنوعی فعلاً پاسخ‌گو نیست؛ بررسی فنی انجام شده، اما تحلیل هوشمند کامل نشد.',
   ai_provider_not_configured: 'کلید API هوش مصنوعی تنظیم نشده.',
@@ -87,7 +89,9 @@ function App() {
   const checkSession = async () => {
     try {
       const response = await apiFetch('/api/auth/session/')
-      if (!response.ok) throw new Error('بررسی نشست کاربر ناموفق بود.')
+      if (!response.ok) throw new Error(response.status >= 500
+        ? 'سرویس در حال حاضر در دسترس نیست؛ لطفاً کمی بعد دوباره تلاش کن.'
+        : 'بررسی نشست کاربر ناموفق بود.')
       const data = await readApiJson(response)
       setAuthUser(data.authenticated ? data.username : null)
       setAuthError('')
@@ -111,12 +115,16 @@ function App() {
       })
       const data = await readApiJson(response)
       if (!response.ok) {
+        if (response.status >= 500 || data.error === 'api_unavailable') throw new Error(apiErrorMessage('api_unavailable', ''))
+        if (data.error === 'too_many_attempts') throw new Error('تعداد تلاش‌های ورود زیاد بود؛ لطفاً ۱۵ دقیقه بعد دوباره تلاش کن.')
+        if (data.error === 'csrf_failed') throw new Error('نشست امن منقضی شد؛ لطفاً دوباره تلاش کن.')
         throw new Error(data.error === 'invalid_credentials'
           ? 'نام کاربری یا رمز عبور اشتباه است.'
           : 'ورود به SPECTRA انجام نشد.')
       }
+      if (data.authenticated !== true) throw new Error('ورود به SPECTRA تأیید نشد؛ لطفاً دوباره تلاش کن.')
       setLoginPassword('')
-      await checkSession()
+      setAuthUser(data.username || loginUsername.trim())
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'ورود ناموفق بود.')
     } finally {
@@ -132,17 +140,17 @@ function App() {
       setWorkspace('chat')
       setMessages([])
       setCurrent(null)
-      await checkSession()
+      setConversations([])
       notify('از حساب کاربری خارج شدی.', 'success')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خروج از حساب ناموفق بود.')
     }
   }
 
-  const refresh = () => apiFetch('/api/ai/conversations/')
+  const refresh = useCallback(() => apiFetch('/api/ai/conversations/')
     .then(response => response.ok ? response.json() : null)
     .then(data => data?.items && setConversations(data.items))
-    .catch(() => {})
+    .catch(() => {}), [])
 
   const copyText = async (text: string, actionId: string) => {
     try {
@@ -216,6 +224,7 @@ function App() {
   }, [error])
 
   useEffect(() => {
+    if (!authUser) return
     apiFetch('/api/ai/models/')
       .then(response => response.ok ? response.json() : null)
       .then(data => {
@@ -229,7 +238,7 @@ function App() {
       })
       .catch(() => {})
     refresh()
-  }, [])
+  }, [authUser, refresh])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
