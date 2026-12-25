@@ -1,12 +1,12 @@
 import base64
 import json
 import logging
-import re
 import os
 import urllib.error
 import urllib.request
 
 from ..base import AIProvider
+from ..catalogue import chat_model, group_for, model_metadata, preferred_rank
 from ..exceptions import ProviderAuthenticationError, ProviderNotConfigured, ProviderRateLimitError, ProviderUnavailableError, ProviderRequestError
 from ..types import AIRequest, AIResponse
 
@@ -16,9 +16,6 @@ logger = logging.getLogger(__name__)
 class OpenAIProvider(AIProvider):
     name = "openai"
     API = "https://api.openai.com/v1"
-    PRIORITY = ("gpt-6", "gpt-5.4", "gpt-5.3", "gpt-5.2", "gpt-5.1", "gpt-5", "gpt-4.1", "gpt-4o")
-    # Snapshot of models that passed a live minimal-response test with the configured API key.
-    VERIFIED_MODEL_IDS = frozenset({"gpt-6-luna"})
 
     def __init__(self):
         self.api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -58,25 +55,10 @@ class OpenAIProvider(AIProvider):
         try:
             with self._request("/models") as response:
                 raw = json.load(response).get("data", [])
-            excluded = ("codex", "audio", "realtime", "transcribe", "tts", "embedding",
-                        "moderation", "image", "instruct")
-            ids = [item.get("id", "") for item in raw
-                   if item.get("id", "").startswith("gpt-")
-                   and not any(term in item.get("id", "").lower() for term in excluded)]
-            ids = [model for model in ids if model in self.VERIFIED_MODEL_IDS]
-            def score(model):
-                for index, prefix in enumerate(self.PRIORITY):
-                    if model == prefix or model.startswith(prefix + "-"):
-                        tier = 0 if "-pro" in model else (2 if any(term in model for term in ("-mini", "-nano")) else 1)
-                        return index, tier
-                return 99, 9
-            ids.sort(key=lambda name: (score(name), name))
-            return [{
-                "id": model, "name": model.upper().replace("-", " "),
-                "provider": self.name, "available": True,
-                "group": "recommended" if index == 0 else ("reasoning" if any(x in model for x in ("-pro", "reasoning")) else "general"),
-                "capability": "chat", "verification_status": "smoke_tested",
-            } for index, model in enumerate(ids)]
+            ids = [item.get("id", "") for item in raw if isinstance(item, dict) and chat_model(self.name, item.get("id"))]
+            ids.sort(key=lambda model: preferred_rank(self.name, model))
+            return [dict(model_metadata(self.name, model, group=group_for(self.name, model)),
+                         availability="catalogue_listed") for model in dict.fromkeys(ids)]
         except Exception:
             logger.exception("Could not retrieve OpenAI model catalogue")
             return []

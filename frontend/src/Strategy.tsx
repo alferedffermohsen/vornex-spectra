@@ -42,7 +42,6 @@ export default function Strategy(){
  const [busy,setBusy]=useState(false)
  const [error,setError]=useState('')
  const load=useCallback(async()=>{
-  setError('')
   try{
    const [m,a,p]=await Promise.all([apiFetch('/api/strategy-memory/'),apiFetch('/api/analytics/outcomes/'),apiFetch('/api/owner-profile/')])
    if(!m.ok)throw Error(await apiError(m))
@@ -52,7 +51,7 @@ export default function Strategy(){
    setItems(md.items||[]);setAnalytics(ad);setProfile(pd)
   }catch(e){setError(e instanceof Error?e.message:'بارگذاری اطلاعات ناموفق بود.')}
  },[])
- useEffect(()=>{void load()},[load])
+ useEffect(()=>{const timer=window.setTimeout(()=>void load(),0);return()=>window.clearTimeout(timer)},[load])
  const save=async(e:FormEvent)=>{
   e.preventDefault();if(!form.title.trim())return
   setBusy(true);setError('')
@@ -87,7 +86,7 @@ export default function Strategy(){
  }
  const s=analytics?.summary
  return <div className="strategy-workspace" dir="rtl">
-  <header className="strategy-heading"><div><div className="strategy-kicker">VORNEX / LEARNING LOOP</div><h1>حافظه راهبردی و تحلیل نتایج</h1><p>یادگیری از داده‌های ثبت‌شده در مسیر جذب مشتری؛ بدون حدس‌زدن علت موفقیت یا شکست.</p></div><button className="strategy-refresh" onClick={()=>void load()} disabled={busy}>به‌روزرسانی داده‌ها</button></header>
+  <header className="strategy-heading"><div><div className="strategy-kicker">VORNEX / LEARNING LOOP</div><h1>حافظه راهبردی و تحلیل نتایج</h1><p>یادگیری از داده‌های ثبت‌شده در مسیر جذب مشتری؛ بدون حدس‌زدن علت موفقیت یا شکست.</p></div><button className="strategy-refresh" onClick={()=>{setError('');void load()}} disabled={busy}>به‌روزرسانی داده‌ها</button></header>
   {error&&<div className="strategy-error" role="alert">{error}</div>}
    <section className="strategy-section owner-profile-section">
     <div className="strategy-section-title"><div><h2>پروفایل کاری VORNEX</h2><p>منبع مرجع خدمات، مهارت‌ها و قواعد ارتباطی. تا وقتی تأییدش نکنی، نباید مبنای تولید پیام یا پیشنهاد قرار بگیرد.</p></div><span className={profile.confirmed?'owner-profile-status confirmed':'owner-profile-status'}>{profile.confirmed?'تأییدشده':'پیش‌نویس؛ نیازمند تأیید'}</span></div>

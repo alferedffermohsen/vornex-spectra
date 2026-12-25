@@ -6,6 +6,7 @@ from django.core.cache import cache
 from google import genai
 from google.genai import types
 from ..base import AIProvider
+from ..catalogue import chat_model, group_for, model_metadata, preferred_rank
 from ..exceptions import ProviderAuthenticationError, ProviderRateLimitError, ProviderUnavailableError, ProviderRequestError
 from ..types import AIRequest, AIResponse
 
@@ -17,20 +18,6 @@ class GeminiProvider(AIProvider):
     name = "gemini"
 
     MODEL_FALLBACKS = {"gemini-3.8-flash": "gemini-3.5-flash-lite", "gemini-3.5-flash-lite": "gemini-3.8-flash"}
-    # Snapshot of models that passed a live minimal-response test with the configured API key.
-    VERIFIED_MODEL_IDS = frozenset({
-        "gemini-3-flash-preview",
-        "gemini-3.8-flash",
-        "gemini-3.7-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-flash-latest",
-        "gemini-4-hydrogen",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-flash-lite-latest",
-    })
 
     def __init__(self):
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -58,33 +45,12 @@ class GeminiProvider(AIProvider):
                     continue
                 if not any("generatecontent" in str(action).lower() for action in actions):
                     continue
-                lowered = model_id.lower()
-                excluded = ("embedding", "aqa", "robotics", "computer-use", "image",
-                            "audio", "live", "tts", "transcribe", "veo", "nano-banana")
-                if any(term in lowered for term in excluded):
-                    continue
-                if model_id in self.VERIFIED_MODEL_IDS and not cache.get("spectra:disabled-model:" + model_id):
+                if chat_model(self.name, model_id) and not cache.get("spectra:disabled-model:" + model_id):
                     candidates.append(model_id)
 
-            def rank(model_id):
-                lowered = model_id.lower()
-                family = 0 if "pro" in lowered else (1 if "flash" in lowered and "lite" not in lowered else 2)
-                match = re.search(r"gemini-(\d+(?:\.\d+)*)", lowered)
-                version = tuple(int(x) for x in match.group(1).split(".")) if match else (0,)
-                return family, tuple(-x for x in version), lowered
-
-            candidates = sorted(set(candidates), key=rank)
-            result = []
-            for index, model_id in enumerate(candidates):
-                lowered = model_id.lower()
-                group = "recommended" if index == 0 else ("reasoning" if "pro" in lowered else ("fast" if "flash" in lowered else "general"))
-                result.append({
-                    "id": model_id, "name": model_id.replace("-", " ").title(),
-                    "group": group, "capability": "chat",
-                    "verification_status": "smoke_tested",
-                    "provider": self.name, "available": True,
-                })
-            return result
+            candidates = sorted(set(candidates), key=lambda model_id: preferred_rank(self.name, model_id))
+            return [dict(model_metadata(self.name, model_id, group=group_for(self.name, model_id)),
+                         availability="catalogue_listed") for model_id in candidates]
         except Exception:
             logger.exception("Could not retrieve Gemini chat models from the live API catalogue.")
             return []

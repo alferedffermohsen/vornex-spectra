@@ -1,10 +1,7 @@
 from django.test import SimpleTestCase, TestCase, override_settings
-from django.core.cache import cache
 from unittest.mock import patch
 from types import SimpleNamespace
 from django.core.files.uploadedfile import SimpleUploadedFile
-from types import SimpleNamespace
-from unittest.mock import patch
 from .files import prepare_upload
 from .exceptions import ProviderNotConfigured, ProviderRateLimitError, ProviderAuthenticationError
 from .router import AIRouter
@@ -37,6 +34,7 @@ class AIRouterTests(SimpleTestCase):
         router = AIRouter({"gemini": gemini, "openai": openai}, "gemini", [])
         self.assertEqual(router.provider_name_for_model("gpt-6-luna"), "openai")
         self.assertEqual(router.provider_name_for_model("gemini-3.8-flash"), "gemini")
+        self.assertIsNone(router.provider_for_model("broken-or-unlisted-model"))
 
 class AttachmentTests(SimpleTestCase):
     def test_text_upload_is_extracted(self):
@@ -51,6 +49,23 @@ class AttachmentTests(SimpleTestCase):
 
 @override_settings(DEBUG=True)
 class AIModelCatalogTests(TestCase):
+    @patch("core.ai.views.AIRouter")
+    def test_configured_default_is_used_when_multiple_recommended_models_are_listed(self, router_cls):
+        class Provider:
+            model = "gemini-3.8-flash"
+            def is_configured(self): return True
+        router_cls.return_value._provider.return_value = Provider()
+        router_cls.return_value.all_models.return_value = [
+            {"id": "gemini-4-hydrogen", "group": "recommended", "provider": "gemini"},
+            {"id": "gemini-3.8-flash", "group": "fast", "provider": "gemini"},
+            {"id": "gpt-6-luna", "group": "recommended", "provider": "openai", "available": False},
+        ]
+        router_cls.return_value.registry = {"gemini": Provider}
+        router_cls.return_value.default_provider = "gemini"
+        response = self.client.get("/api/ai/models/")
+        self.assertEqual(response.json()["default_model"], "gemini-3.8-flash")
+        self.assertEqual([item["id"] for item in response.json()["models"]], ["gemini-4-hydrogen", "gemini-3.8-flash"])
+
     @patch("core.ai.views.AIRouter")
     def test_model_catalog_exposes_only_verified_models_and_default(self, router_cls):
         class Provider:
@@ -90,6 +105,9 @@ class AIModelCatalogTests(TestCase):
         self.assertEqual(data["default_model"], "")
         self.assertFalse(data["capabilities"]["chat"]["available"])
         self.assertEqual(data["catalog_status"], "no_configured_models")
+        self.assertTrue(data["catalogue"])
+        self.assertTrue(all(item["available"] is False for item in data["catalogue"]))
+        self.assertTrue(all(item["verification_status"] == "unverified" for item in data["catalogue"]))
 
 
 class GeminiVerifiedModelCatalogTests(SimpleTestCase):
@@ -100,13 +118,18 @@ class GeminiVerifiedModelCatalogTests(SimpleTestCase):
         client.return_value.models.list.return_value = [
             SimpleNamespace(name="models/gemini-3.8-flash", supported_generation_methods=["generateContent"]),
             SimpleNamespace(name="models/gemini-3.1-pro-preview", supported_generation_methods=["generateContent"]),
+            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_generation_methods=["generateContent"]),
             SimpleNamespace(name="models/gemini-3.8-live", supported_generation_methods=["generateContent"]),
             SimpleNamespace(name="models/gemini-embedding-001", supported_generation_methods=["embedContent"]),
         ]
         models = GeminiProvider().list_models()
         ids = [item["id"] for item in models]
-        self.assertEqual(ids, ["gemini-3.8-flash"])
-        self.assertEqual([item["verification_status"] for item in models], ["smoke_tested"])
+        self.assertEqual(ids, ["gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-3.5-flash-lite"])
+        self.assertEqual([item["verification_status"] for item in models], ["catalogue_listed"] * 3)
+        self.assertEqual(models[1]["group"], "reasoning")
+        self.assertEqual(models[1]["pricing"], "unknown")
+        self.assertEqual(models[2]["group"], "fast")
+        self.assertNotIn("gemini-3.8-live", ids)
         client.return_value.models.list.assert_called_once()
 
     @patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"})
@@ -171,9 +194,10 @@ class OpenAIProviderTests(SimpleTestCase):
         }).encode())
         models = OpenAIProvider().list_models()
         ids = [item["id"] for item in models]
-        self.assertEqual(ids, ["gpt-6-luna"])
-        self.assertEqual(models[0]["verification_status"], "smoke_tested")
-        self.assertNotIn("gpt-6-astra", ids)
+        self.assertEqual(ids, ["gpt-6-luna", "gpt-6-astra"])
+        self.assertEqual(models[0]["verification_status"], "catalogue_listed")
+        self.assertEqual(models[0]["pricing"], "paid_api")
+        self.assertIn("gpt-6-astra", ids)
         self.assertNotIn("gpt-4o-mini", ids)
         self.assertNotIn("gpt-5.4-codex", ids)
         self.assertNotIn("text-embedding-3-large", ids)

@@ -1,8 +1,9 @@
 from django.urls import path
-from .views import ai_status, ai_chat, conversations, conversation_detail, ai_models, ai_chat_stream, conversation_from_audit
+from .views import ai_status, ai_chat, conversations, conversation_detail, ai_models, ai_chat_stream, ai_search, conversation_from_audit
 urlpatterns=[
     path("status/",ai_status,name="ai-status"),
     path("models/",ai_models,name="ai-models"),
+    path("search/",ai_search,name="ai-search"),
     path("chat/",ai_chat,name="ai-chat"),
     path("chat/stream/",ai_chat_stream,name="ai-chat-stream"),
     path("conversations/",conversations,name="ai-conversations"),
