@@ -42,6 +42,8 @@ class ChatMessage(models.Model):
     model = models.CharField(max_length=100, blank=True)
     usage = models.JSONField(default=dict, blank=True)
     attachments = models.JSONField(default=list, blank=True)
+    sources = models.JSONField(default=list, blank=True)
+    search_info = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

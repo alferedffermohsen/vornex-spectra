@@ -33,7 +33,10 @@ class AIRouter:
         return None
 
     def provider_for_model(self, model=None):
-        return self._provider(self.provider_name_for_model(model) or self.default_provider)
+        if model:
+            name = self.provider_name_for_model(model)
+            return self._provider(name) if name else None
+        return self._provider(self.default_provider)
 
     def all_models(self):
         models = []
@@ -41,7 +44,8 @@ class AIRouter:
             provider = self._provider(name)
             if provider and provider.is_configured():
                 try:
-                    models.extend(provider.list_models())
+                    models.extend(item for item in provider.list_models()
+                                  if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] and item.get("available", True) is not False)
                 except Exception:
                     logger.exception("Could not load models for provider %s", name)
         return models
