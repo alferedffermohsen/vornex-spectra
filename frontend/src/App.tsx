@@ -11,13 +11,16 @@ import './FinalPolish.css'
 import './Workspace.css'
 import './Studio.css'
 import './ChatDark.css'
-import { ArrowLeft, ArrowUpRight, BrainCircuit, ChartNoAxesCombined, Check, ChevronDown, ChevronLeft, CircleHelp, Copy, Download, FileText, FolderOpen, Globe2, History, Image, Link2, LogOut, Menu, MessageSquare, MoreHorizontal, Paperclip, Pencil, Pin, Plus, RefreshCw, Search, Send, ShieldCheck, Sparkles, Target, Trash2, X } from 'lucide-react'
+import './Minimal.css'
+import { ArrowLeft, ArrowUpRight, BrainCircuit, ChartNoAxesCombined, Check, ChevronDown, ChevronLeft, CircleHelp, Copy, Download, FileText, FolderOpen, Globe2, History, Image, Link2, LogOut, Menu, MessageSquare, MoreHorizontal, Paperclip, Pencil, Pin, Plus, RefreshCw, Search, ShieldCheck, Sparkles, Target, Trash2, X } from 'lucide-react'
 import { buildAuditMarkdown } from './auditReport'
-import { artifactIntent, fallbackModels, formatMessageTime, mergeModels, modelName, modelSelectable, modelVerificationLabel, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost, type Artifact, type Conversation, type FileItem, type Message, type Model } from './chatState'
+import ModelPicker, { type ModelSection } from './ModelPicker'
+import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, mergeModels, modelName, modelSelectable, nextChatModel, nextImageModel, parseSseFrame, providerForModel, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost, type Artifact, type Conversation, type FileItem, type Message, type Model } from './chatState'
 type AuditHistoryItem = { id: string; page_title?: string; final_url?: string; submitted_url?: string; created_at: string; http_status?: number | null; status: string }
 type AuditProgress = { percent: number; message: string; stage: string; pages_completed?: number; pages_total?: number; current_url?: string }
 
 const ChatMarkdown = lazy(() => import('./ChatMarkdown'))
+const SendIcon = () => <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" transform="rotate(-35 12 12)" d="M3 3.5 21 12 3 20.5v-7l12-1.5L3 10.5z"/></svg>
 
 async function readApiJson(response: Response): Promise<any> {
   const raw = await response.text()
@@ -48,18 +51,10 @@ const apiErrorMessage = (code: string | undefined, fallback: string) => ({
   conversation_not_found: 'این گفتگو پیدا نشد یا به حساب دیگری تعلق دارد.',
 } as Record<string, string>)[code || ''] || code || fallback
 
-const modelGroups = [
-  { id: 'all', label: 'همه' },
-  { id: 'recommended', label: 'پیشنهادی' },
-  { id: 'reasoning', label: 'استدلالی' },
-  { id: 'fast', label: 'سریع' },
-  { id: 'general', label: 'عمومی' },
-]
-
 const starter = [
   { icon: Globe2, title: 'تحلیل وب‌سایت', description: 'بررسی فرصت‌های تجاری، تجربه کاربری و ایرادهای فنی' },
   { icon: Target, title: 'ارزیابی مشتری بالقوه', description: 'شناخت شرکت، سنجش تناسب و پیشنهاد پیام اولیه' },
-  { icon: FileText, title: 'فایل، PDF و تصویر', description: 'تحلیل پیوست‌ها یا ساخت PDF و تصویر ساده' },
+  { icon: Image, title: 'تولید تصویر', description: 'ساخت تصویر با مدل‌های هوش مصنوعی' },
   { icon: Search, title: 'جست‌وجوی وب', description: 'آخرین اخبار و منابع عمومی را درباره موضوع دلخواهت جست‌وجو کن' },
 ]
 
@@ -76,19 +71,19 @@ function App() {
   const [files, setFiles] = useState<File[]>([])
   const [quickUrl, setQuickUrl] = useState('')
   const [models, setModels] = useState<Model[]>(fallbackModels)
-  const [model, setModel] = useState('')
-  const [defaultModel, setDefaultModel] = useState('')
-  const [modelGroup, setModelGroup] = useState('all')
-  const [modelProvider, setModelProvider] = useState<'gemini' | 'openai' | 'xai'>('gemini')
+  const [imageModels, setImageModels] = useState<Model[]>(fallbackImageModels)
+  const [model, setModel] = useState('gemini-3.8-flash')
+  const [defaultModel, setDefaultModel] = useState('gemini-3.8-flash')
+  const [defaultImageModel, setDefaultImageModel] = useState(fallbackImageModels[0].id)
+  const [modelProvider, setModelProvider] = useState<ModelSection>('gemini')
   const [modelLoading, setModelLoading] = useState(true)
   const [modelCatalogueError, setModelCatalogueError] = useState(false)
-  const [providerStatus, setProviderStatus] = useState<Record<string, { configured: boolean; selectable_models: number; catalogue_models?: number; catalogue_status?: string }>>({})
   const [webSearch, setWebSearch] = useState<'auto' | 'on' | 'off'>('auto')
   const [thinking, setThinking] = useState(false)
   const [webSearchOpen, setWebSearchOpen] = useState(false)
   const closeWebSearch = useCallback(() => setWebSearchOpen(false), [])
   const [conversations, setConversations] = useState<Conversation[]>([])
-  const [current, setCurrent] = useState<string | null>(null)
+  const [current, setCurrent] = useState<string | null>(() => chatIdFromPath(window.location.pathname))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [modelOpen, setModelOpen] = useState(false)
@@ -124,6 +119,10 @@ function App() {
   const openChatRequest = useRef(0)
   const sessionEpoch = useRef(0)
   const sendAbort = useRef<AbortController | null>(null)
+  const routeRef = useRef<string | null>(chatIdFromPath(window.location.pathname))
+  const newChatRequests = useRef(new Map<string, Promise<string | null>>())
+  const initialRoute = useRef(false)
+  const persistedChats = useRef(new Set<string>())
 
   const checkSession = async () => {
     try {
@@ -187,9 +186,10 @@ function App() {
       setConversations([])
       setModel('')
       setDefaultModel('')
+      setDefaultImageModel(fallbackImageModels[0].id)
       setModels(fallbackModels)
+      setImageModels(fallbackImageModels)
       setModelProvider('gemini')
-      setProviderStatus({})
       setModelLoading(true)
       setModelCatalogueError(false)
       setPrompt('')
@@ -219,6 +219,11 @@ function App() {
       setAuditProgress(null)
       setBusy(false)
       setError('')
+      routeRef.current = null
+      initialRoute.current = false
+      persistedChats.current.clear()
+      newChatRequests.current.clear()
+      if (window.location.pathname !== '/') window.history.replaceState(null, '', '/')
       notify('از حساب کاربری خارج شدی.', 'success')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خروج از حساب ناموفق بود.')
@@ -376,20 +381,22 @@ function App() {
       if (epoch !== sessionEpoch.current) return
       if (!Array.isArray(data?.models)) throw new Error('invalid_model_catalogue')
       const list = mergeModels(data.models, [...(Array.isArray(data.catalogue) ? data.catalogue : []), ...fallbackModels])
-      setModels(list)
-      if (data.providers) setProviderStatus(data.providers)
-      const nextDefault = data.default_model || data.models.find((item: Model) => modelSelectable(item))?.id || ''
+      const images = mergeModels(Array.isArray(data.image_models) ? data.image_models : [], fallbackImageModels).filter(isImageModel)
+      setModels(list.filter(item => !isImageModel(item)))
+      setImageModels(images)
+      const nextDefault = data.default_model || data.models.find((item: Model) => modelSelectable(item) && !isImageModel(item))?.id || nextChatModel('', '', list)
+      const nextImage = data.default_image_model || nextImageModel('', '', images)
       setDefaultModel(nextDefault)
-      setModel(current => nextChatModel(current, nextDefault, list))
-      if (chooseProvider && nextDefault) setModelProvider(providerForModel(nextDefault))
-      else if (chooseProvider && data.providers?.xai?.configured && !data.providers?.gemini?.configured) setModelProvider('xai')
-      else if (chooseProvider && data.providers?.openai?.configured && !data.providers?.gemini?.configured) setModelProvider('openai')
+      setDefaultImageModel(nextImage)
+      setModel(current => isImageModel(current) ? nextImageModel(current, nextImage, images) : nextChatModel(current, nextDefault, list))
+      if (chooseProvider && nextDefault && !chatIdFromPath(window.location.pathname)) setModelProvider(providerForModel(nextDefault))
     } catch {
       if (epoch === sessionEpoch.current) {
         setModelCatalogueError(true)
-        setModels(current => mergeModels([], [...current.map(item => item.available === true ? { ...item, available: false, verification_status: 'unverified', availability: 'catalogue_unavailable' } : item), ...fallbackModels]))
-        setModel('')
-        setDefaultModel('')
+        setModels(current => mergeModels([], [...current, ...fallbackModels]))
+        setImageModels(current => mergeModels([], [...current, ...fallbackImageModels]).filter(isImageModel))
+        setModel(current => current || nextChatModel('', '', fallbackModels))
+        setDefaultModel(current => current || nextChatModel('', '', fallbackModels))
       }
     } finally {
       window.clearTimeout(timer)
@@ -408,23 +415,55 @@ function App() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, busy])
 
+  const navigateToChat = useCallback((id: string, replace = false) => {
+    if (!id) return
+    routeRef.current = id
+    setCurrent(id)
+    const path = chatPath(id)
+    if (path !== '/' && window.location.pathname !== path) window.history[replace ? 'replaceState' : 'pushState']({ chatId: id }, '', path)
+  }, [])
+
+  const createChat = useCallback((replace = false): Promise<string | null> => {
+    const id = crypto.randomUUID()
+    const epoch = sessionEpoch.current
+    const selected = nextChatModel(model, defaultModel, models)
+    navigateToChat(id, replace)
+    setMessages([])
+    setPrompt('')
+    setFiles([])
+    setError('')
+    setModel(selected)
+    setModelProvider(providerForModel(selected))
+    const request = (async () => {
+      try {
+        const response = await apiFetch('/api/ai/conversations/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, model: selected }) })
+        const data = await readApiJson(response)
+        if (epoch !== sessionEpoch.current) return null
+        if (!response.ok) throw new Error(apiErrorMessage(data.error, 'ایجاد گفتگو ناموفق بود.'))
+        persistedChats.current.add(id)
+        const conversation = { id, title: data.title || 'گفتگوی جدید', model: data.model ?? selected, pinned: data.pinned || false, created_at: data.created_at, updated_at: data.updated_at }
+        setConversations(items => sortConversations([conversation, ...items.filter(item => item.id !== id)]))
+        return id
+      } catch (err) {
+        if (epoch === sessionEpoch.current && routeRef.current === id) setError(err instanceof Error ? err.message : 'ایجاد گفتگو ناموفق بود.')
+        return null
+      }
+    })()
+    newChatRequests.current.set(id, request)
+    void request.finally(() => { if (newChatRequests.current.get(id) === request) newChatRequests.current.delete(id) })
+    return request
+  }, [defaultModel, model, models, navigateToChat])
+
   const newChat = useCallback(() => {
     if (busy) return
     openChatRequest.current += 1
     setWorkspace('chat')
-    setMessages([])
-    setCurrent(null)
-    setError('')
-    setPrompt('')
-    setFiles([])
-    const nextModel = nextChatModel(model, defaultModel, models)
-    setModel(nextModel)
-    if (nextModel) setModelProvider(providerForModel(nextModel))
     setModelOpen(false)
     setHistoryMenu(null)
     setEditing(null)
     setSidebar(false)
-  }, [busy, defaultModel, model, models])
+    void createChat()
+  }, [busy, createChat])
 
   useEffect(() => {
     if (!authUser) return
@@ -435,10 +474,13 @@ function App() {
     return () => document.removeEventListener('keydown', shortcut)
   }, [authUser, newChat])
 
-  const openChat = async (id: string) => {
-    if (busy) return
+  const openChat = useCallback(async (id: string, navigate = true) => {
+    if (!chatIdFromPath(chatPath(id))) return
+    if (sendAbort.current) { sendAbort.current.abort(); sendAbort.current = null; setBusy(false) }
     const requestId = ++openChatRequest.current
     const epoch = sessionEpoch.current
+    if (navigate) navigateToChat(id)
+    else { routeRef.current = id; setCurrent(id) }
     setModelOpen(false)
     setHistoryMenu(null)
     setEditing(null)
@@ -447,34 +489,80 @@ function App() {
     setError('')
     setPrompt('')
     setFiles([])
+    setMessages([])
     try {
       const response = await apiFetch('/api/ai/conversations/' + id + '/')
       const data = await readApiJson(response)
-      if (!response.ok) throw new Error('گفت‌وگو بارگذاری نشد.')
+      if (!response.ok) throw new Error(apiErrorMessage(data.error, 'گفت‌وگو بارگذاری نشد.'))
       if (epoch !== sessionEpoch.current || requestId !== openChatRequest.current) return
-      setCurrent(data.id)
+      persistedChats.current.add(id)
+      setCurrent(data.id || id)
       setMessages(data.messages || [])
-      if (data.model) {
-        const available = nextChatModel(data.model, defaultModel, models)
-        setModel(available)
-        if (available) setModelProvider(providerForModel(available))
-      }
+      const selected = isImageModel(data.model || '') ? nextImageModel(data.model, defaultImageModel, imageModels) : nextChatModel(data.model || '', defaultModel, models)
+      setModel(selected)
+      if (selected) setModelProvider(sectionForModel(selected))
     } catch (err) {
       if (epoch === sessionEpoch.current && requestId === openChatRequest.current) setError(err instanceof Error ? err.message : 'بارگذاری گفت‌وگو ناموفق بود.')
     }
+  }, [defaultImageModel, defaultModel, imageModels, models, navigateToChat])
+
+  useEffect(() => {
+    if (!authUser || initialRoute.current) return
+    const timer = window.setTimeout(() => {
+      if (initialRoute.current) return
+      initialRoute.current = true
+      const id = chatIdFromPath(window.location.pathname)
+      if (id) void openChat(id, false)
+      else if (isChatRoute(window.location.pathname)) setError('آدرس گفتگو معتبر نیست.')
+      else void createChat(true)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [authUser, createChat, openChat])
+
+  useEffect(() => {
+    if (!authUser) return
+    const navigate = () => {
+      const id = chatIdFromPath(window.location.pathname)
+      if (id) void openChat(id, false)
+      else if (isChatRoute(window.location.pathname)) setError('آدرس گفتگو معتبر نیست.')
+      else {
+        openChatRequest.current += 1
+        if (sendAbort.current) { sendAbort.current.abort(); sendAbort.current = null; setBusy(false) }
+        routeRef.current = null
+        setCurrent(null)
+        setMessages([])
+        setPrompt('')
+        setFiles([])
+        setError('')
+        setWorkspace('chat')
+      }
+    }
+    window.addEventListener('popstate', navigate)
+    return () => window.removeEventListener('popstate', navigate)
+  }, [authUser, openChat])
+
+  const saveModel = (selected: Model) => {
+    if (!current || selected.id === model) return
+    const id = current
+    const epoch = sessionEpoch.current
+    void (async () => {
+      const pending = newChatRequests.current.get(id)
+      if (pending && !(await pending)) return
+      if (epoch !== sessionEpoch.current) return
+      const response = await apiFetch('/api/ai/conversations/' + id + '/', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: selected.id }) })
+      if (epoch !== sessionEpoch.current) return
+      if (!response.ok) throw new Error('انتخاب مدل برای این گفتگو ذخیره نشد.')
+      setConversations(items => items.map(item => item.id === id ? { ...item, model: selected.id, provider: selected.provider } : item))
+    })().catch(err => { if (epoch === sessionEpoch.current) notify(err instanceof Error ? err.message : 'ذخیره انتخاب مدل ناموفق بود.', 'error') })
   }
 
   const chooseModel = (selected: Model) => {
     if (!modelSelectable(selected)) return
     if (!selected.thinking_supported) setThinking(false)
     setModel(selected.id)
-    setModelProvider(providerForModel(selected.id))
+    setModelProvider(sectionForModel(selected.id))
     setModelOpen(false)
-    if (!current || selected.id === model) return
-    const epoch = sessionEpoch.current
-    void apiFetch('/api/ai/conversations/' + current + '/', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: selected.id }) })
-      .then(response => { if (epoch !== sessionEpoch.current) return; if (!response.ok) throw new Error('انتخاب مدل برای این گفتگو ذخیره نشد.'); setConversations(items => items.map(item => item.id === current ? { ...item, model: selected.id, provider: selected.provider } : item)) })
-      .catch(err => { if (epoch === sessionEpoch.current) notify(err instanceof Error ? err.message : 'ذخیره انتخاب مدل ناموفق بود.', 'error') })
+    saveModel(selected)
   }
 
   const rename = async (id: string) => {
@@ -584,11 +672,12 @@ function App() {
 
   const send = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault()
-    if (busy || (!prompt.trim() && !files.length)) return
-    if (!models.some(item => item.id === model && modelSelectable(item)) && !artifactIntent(prompt)) {
-      setError('مدل انتخاب‌شده در حال حاضر در دسترس نیست.')
+    if (busy || (!prompt.trim() && (!files.length || isImageModel(model)))) return
+    if (!model && !artifactIntent(prompt)) {
+      setError('ابتدا یک مدل انتخاب کن.')
       return
     }
+    const imageMode = isImageModel(model)
     const text = prompt.trim() || 'فایل‌های پیوست‌شده را تحلیل کن.'
     const selectedFiles = [...files]
     const userId = crypto.randomUUID()
@@ -605,6 +694,7 @@ function App() {
     const form = new FormData()
     form.append('prompt', text)
     form.append('model', model)
+    form.append('mode', imageMode ? 'image' : 'chat')
     form.append('stream', '1')
     form.append('web_search', webSearch)
     form.append('thinking_mode', thinking ? 'true' : 'false')
@@ -618,6 +708,17 @@ function App() {
     const active = () => epoch === sessionEpoch.current && !controller.signal.aborted
 
     try {
+      if (current) {
+        const pending = newChatRequests.current.get(current)
+        if (pending) await pending
+        if (!active()) return
+      }
+      if (current && !persistedChats.current.has(current)) {
+        const saved = await apiFetch('/api/ai/conversations/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: current, model }), signal: controller.signal })
+        const data = await readApiJson(saved)
+        if (!saved.ok) throw new Error(apiErrorMessage(data.error, 'ذخیره گفتگو ناموفق بود.'))
+        persistedChats.current.add(current)
+      }
       const response = await apiFetch('/api/ai/chat/stream/', { method: 'POST', body: form, signal: controller.signal })
       if (!active()) return
       const contentType = response.headers.get('content-type') || ''
@@ -625,7 +726,7 @@ function App() {
         let message = 'درخواست ناموفق بود.'
         try {
           const data = await readApiJson(response)
-          message = data.error ? apiErrorMessage(data.error, data.detail || message) : data.detail || message
+          message = data.detail || (data.error ? apiErrorMessage(data.error, message) : message)
         } catch {}
         throw new Error(message)
       }
@@ -643,7 +744,7 @@ function App() {
           const eventData = parseSseFrame(frame)
           if (!eventData) return
           if (eventData.type === 'start') {
-            if (eventData.conversation_id) setCurrent(eventData.conversation_id)
+            if (eventData.conversation_id) { navigateToChat(eventData.conversation_id, !routeRef.current); persistedChats.current.add(eventData.conversation_id) }
             if (typeof eventData.thinking_mode === 'boolean' || eventData.searching) setMessages(value => value.map(message => message.id === streamId ? { ...message, thinking_mode: eventData.thinking_mode ?? message.thinking_mode, search_info: eventData.searching ? { state: 'searching' } : message.search_info } : message))
           } else if (eventData.type === 'sources') {
             setMessages(value => value.map(message => message.id === streamId ? { ...message, sources: eventData.sources || [], search_info: eventData.search_info || {} } : message))
@@ -657,15 +758,16 @@ function App() {
             setMessages(value => value.map(message => message.id === streamId ? { ...message, artifacts: eventData.artifacts || [] } : message))
           } else if (eventData.type === 'done') {
             completed = true
-            setCurrent(eventData.conversation_id)
+            if (eventData.conversation_id) { navigateToChat(eventData.conversation_id, !routeRef.current); persistedChats.current.add(eventData.conversation_id) }
             const actual = eventData.model || model
-            if (eventData.model) setModel(actual)
+            if (eventData.model) { setModel(actual); setModelProvider(sectionForModel(actual)) }
             if (eventData.model && actual !== model) notify(`پاسخ با مدل ${actual} دریافت شد.`, 'info')
             setMessages(value => value.map(message => message.id === streamId ? { ...message, model: eventData.model || '', provider: eventData.provider || message.provider, created_at: eventData.created_at || message.created_at, sources: eventData.sources || message.sources, search_info: eventData.search_info || message.search_info, thinking_mode: eventData.thinking_mode ?? message.thinking_mode, artifacts: eventData.artifacts || message.artifacts } : message))
             refresh()
           } else if (eventData.type === 'error') {
             if (eventData.conversation_id) {
-              setCurrent(eventData.conversation_id)
+              navigateToChat(eventData.conversation_id, !routeRef.current)
+              persistedChats.current.add(eventData.conversation_id)
               refresh()
             }
             throw new Error(eventData.message || 'پاسخ هوش مصنوعی با خطا متوقف شد.')
@@ -689,8 +791,8 @@ function App() {
       } else {
         const data = await readApiJson(response)
         if (!active()) return
-        setCurrent(data.conversation_id)
-        if (data.model) setModel(data.model)
+        if (data.conversation_id) { navigateToChat(data.conversation_id, !routeRef.current); persistedChats.current.add(data.conversation_id) }
+        if (data.model) { setModel(data.model); setModelProvider(sectionForModel(data.model)) }
         setMessages(value => [...value, { id: streamId, role: 'assistant', text: data.text, model: data.model, provider: data.provider, created_at: data.created_at, sources: data.sources, search_info: data.search_info, thinking_mode: data.thinking_mode, artifacts: data.artifacts }])
         refresh()
       }
@@ -764,7 +866,7 @@ function App() {
    setAuditProgress({percent:100,stage:'completed',message:'بررسی و تحلیل کامل شد',pages_completed:pageCount,pages_total:audit.result?.crawl?.max_pages||250})
    await new Promise(resolve=>window.setTimeout(resolve,650))
    if(!active())return
-   setCurrent(chat.conversation_id);setModel(nextChatModel(chat.model||'',defaultModel,models));setMessages(chat.messages||[]);setWorkspace('chat');refresh();setPrompt('');setQuickUrl('');notify('تحلیل ذخیره شد و به گفتگوی اختصاصی متصل شد.','success')
+   navigateToChat(chat.conversation_id);persistedChats.current.add(chat.conversation_id);setModel(nextChatModel(chat.model||'',defaultModel,models));setMessages(chat.messages||[]);setWorkspace('chat');refresh();setPrompt('');setQuickUrl('');notify('تحلیل ذخیره شد و به گفتگوی اختصاصی متصل شد.','success')
   }catch(e){if(active())setError(e instanceof Error && (e.message.includes('robots.txt') || e.message.includes('robots_disallowed')) ? 'این وب‌سایت در robots.txt دسترسی ربات‌های خودکار به این صفحه را مسدود کرده است؛ SPECTRA نمی‌تواند بدون اجازهٔ سایت آن را بخزد. برای تحلیل کامل، دسترسی خزنده را از مدیر سایت درخواست کن.' : e instanceof Error ? e.message:'تحلیل لینک ناموفق بود.')}
   finally{if(active()){setAiReviewBusy(false);setAuditProgress(null)}}
  }
@@ -803,14 +905,13 @@ function App() {
   }catch(err){if(epoch===sessionEpoch.current){setAuditError(err instanceof Error?err.message:'حذف گزارش‌ها ناموفق بود.');setAuditDeleteTarget(null)}}
   finally{if(epoch===sessionEpoch.current){auditDeleteLock.current=false;setAuditDeleteBusy(false)}}
  }
- const reopenAudit=async(id:string)=>{const epoch=sessionEpoch.current;try{const r=await apiFetch('/api/audits/'+id+'/');const d=await readApiJson(r);if(epoch!==sessionEpoch.current)return;if(!r.ok)throw Error(d.error||'بازکردن گزارش ناموفق بود.');const result=d.result||{},ai=result.ai_analysis;if(result.conversation_id){await openChat(result.conversation_id)}else{const lines=buildAuditMarkdown(d,ai||{});const saved=await apiFetch('/api/ai/conversations/from-audit/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({audit_id:id,summary:lines,model:ai?.model||model})});const chat=await readApiJson(saved);if(epoch!==sessionEpoch.current)return;if(!saved.ok)throw Error(chat.error||'ذخیره گفتگو ناموفق بود.');setCurrent(chat.conversation_id);setModel(nextChatModel(chat.model||'',defaultModel,models));setMessages(chat.messages||[]);refresh()}if(epoch===sessionEpoch.current){setWorkspace('chat');setAuditHistoryOpen(false)}}catch(e){if(epoch===sessionEpoch.current)setAuditError(e instanceof Error?e.message:'بازکردن گزارش ناموفق بود.')}}
+ const reopenAudit=async(id:string)=>{const epoch=sessionEpoch.current;try{const r=await apiFetch('/api/audits/'+id+'/');const d=await readApiJson(r);if(epoch!==sessionEpoch.current)return;if(!r.ok)throw Error(d.error||'بازکردن گزارش ناموفق بود.');const result=d.result||{},ai=result.ai_analysis;if(result.conversation_id){await openChat(result.conversation_id)}else{const lines=buildAuditMarkdown(d,ai||{});const saved=await apiFetch('/api/ai/conversations/from-audit/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({audit_id:id,summary:lines,model:ai?.model||model})});const chat=await readApiJson(saved);if(epoch!==sessionEpoch.current)return;if(!saved.ok)throw Error(chat.error||'ذخیره گفتگو ناموفق بود.');navigateToChat(chat.conversation_id);persistedChats.current.add(chat.conversation_id);setModel(nextChatModel(chat.model||'',defaultModel,models));setMessages(chat.messages||[]);refresh()}if(epoch===sessionEpoch.current){setWorkspace('chat');setAuditHistoryOpen(false)}}catch(e){if(epoch===sessionEpoch.current)setAuditError(e instanceof Error?e.message:'بازکردن گزارش ناموفق بود.')}}
  const applyStarter=(text:string)=>{setPrompt(text);document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus()}
- const providerModels=models.filter(m=>m.provider===modelProvider)
- const visibleModelGroups=modelGroups.filter(group=>group.id==='all'||providerModels.some(item=>item.group===group.id))
- const filteredModels=providerModels.filter(m=>modelGroup==='all'||m.group===modelGroup)
- const modelAvailable=models.some(item=>item.id===model&&modelSelectable(item))
- const thinkingAvailable=models.some(item=>item.id===model&&item.available!==false&&item.thinking_supported===true)
+ const imageMode=isImageModel(model)
+ const modelAvailable=models.some(item=>item.id===model&&modelSelectable(item))||imageModels.some(item=>item.id===model&&modelSelectable(item))
+ const thinkingAvailable=!imageMode&&models.some(item=>item.id===model&&item.thinking_supported===true)
  const localArtifact=Boolean(artifactIntent(prompt))
+ const enterImageMode=()=>{const selected=nextImageModel(model,defaultImageModel,imageModels);if(selected){const item=imageModels.find(item=>item.id===selected);setModel(selected);setModelProvider('image');setThinking(false);setFiles([]);setModelOpen(false);if(item)saveModel(item);window.setTimeout(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus(),0)}}
  const historyMenuConversation=conversations.find(item=>item.id===historyMenu)
  if(authLoading)return <div className="auth-loading" dir="rtl"><div className="auth-orb">V</div><p>در حال بررسی نشست امن...</p></div>
  if(!authUser)return <main className="auth-screen" dir="rtl">{toast&&<div className={"spectra-toast "+toast.kind} role="status" aria-live="polite"><span>{toast.kind==='success'?<Check size={17}/>:toast.kind==='error'?<X size={17}/>:<CircleHelp size={17}/>}</span>{toast.message}<button onClick={()=>setToast(null)} aria-label="بستن"><X size={16}/></button></div>}<form className="auth-card"  onSubmit={submitLogin}><div className="auth-brand"><span>V</span><div><b>VORNEX.</b><small>S P E C T R A</small></div></div><p className="auth-kicker">PRIVATE OWNER WORKSPACE</p><h1>ورود به SPECTRA</h1><p className="auth-description">این محیط خصوصی است. برای دسترسی، با حساب مالک وارد شوید.</p>{authError&&<div className="auth-error" role="alert">{authError}</div>}<label><span>نام کاربری</span><input autoComplete="username" value={loginUsername} onChange={e=>setLoginUsername(e.target.value)} required/></label><label><span>رمز عبور</span><input type="password" autoComplete="current-password" value={loginPassword} onChange={e=>setLoginPassword(e.target.value)} required/></label><button type="submit" disabled={authBusy||!loginUsername.trim()||!loginPassword}>{authBusy?'در حال ورود...':'ورود امن'}</button><small>حساب عمومی وجود ندارد؛ حساب مالک باید از طریق مدیریت محلی Django ساخته شود.</small></form></main>
@@ -823,17 +924,17 @@ function App() {
    <button className={'nav-active nav-strategy '+(workspace==='strategy'?'':'nav-secondary')} onClick={()=>setWorkspace('strategy')}><span><ChartNoAxesCombined size={18}/></span> حافظه راهبردی و تحلیل نتایج <i>03</i></button>
    <div className="section-label history-label">گفتگوهای اخیر <span>{conversations.length}</span></div>
    <div className="history-list">{conversations.length===0?<p className="empty-history">هنوز گفتگویی ثبت نشده</p>:conversations.map(c=><div className={'history-row '+(current===c.id?'selected':'')} key={c.id}>
-    {editing===c.id?<div className="history-edit"><input autoFocus aria-label="عنوان گفتگو" maxLength={180} value={editTitle} onChange={e=>setEditTitle(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')void rename(c.id);if(e.key==='Escape')setEditing(null)}}/><button aria-label="ذخیره عنوان" disabled={historyBusy!==null||!editTitle.trim()} onClick={()=>void rename(c.id)}><Check size={15}/></button><button aria-label="لغو تغییر عنوان" onClick={()=>setEditing(null)}><X size={15}/></button></div>:<><button className="history-title" title={c.title} aria-label={c.title} disabled={busy} onClick={()=>void openChat(c.id)}>{c.pinned&&<span className="history-pin" title="سنجاق‌شده" aria-label="سنجاق‌شده"><Pin size={14}/></span>}<span>{c.title}</span></button><button className={'history-trigger '+(historyMenu===c.id?'active':'')} data-history-trigger={c.id} aria-label="گزینه‌های گفتگو" aria-haspopup="menu" aria-expanded={historyMenu===c.id} disabled={busy||historyBusy!==null} onClick={event=>showHistoryMenu(event,c)}><MoreHorizontal size={18}/></button></>}
+    {editing===c.id?<div className="history-edit"><input autoFocus aria-label="عنوان گفتگو" maxLength={180} value={editTitle} onChange={e=>setEditTitle(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')void rename(c.id);if(e.key==='Escape')setEditing(null)}}/><button aria-label="ذخیره عنوان" disabled={historyBusy!==null||!editTitle.trim()} onClick={()=>void rename(c.id)}><Check size={15}/></button><button aria-label="لغو تغییر عنوان" onClick={()=>setEditing(null)}><X size={15}/></button></div>:<><a className="history-title" href={chatPath(c.id)} title={c.title} aria-label={c.title} onClick={event=>{if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();void openChat(c.id)}}>{c.pinned&&<span className="history-pin" title="سنجاق‌شده" aria-label="سنجاق‌شده"><Pin size={14}/></span>}<span>{c.title}</span></a><button className={'history-trigger '+(historyMenu===c.id?'active':'')} data-history-trigger={c.id} aria-label="گزینه‌های گفتگو" aria-haspopup="menu" aria-expanded={historyMenu===c.id} disabled={busy||historyBusy!==null} onClick={event=>showHistoryMenu(event,c)}><MoreHorizontal size={18}/></button></>}
    </div>)}</div>
    <div className="sidebar-bottom"><div className="privacy"><span><ShieldCheck size={21}/></span><div><b>کنترل کامل در دست توست</b><small>کلیدهای API فقط روی بک‌اند می‌مانند.</small></div></div><div className="profile"><div className="profile-avatar">V</div><div><b>VORNEX Workspace</b><small>Personal intelligence</small></div><span className="online-dot"/></div></div>
   </aside>
   {sidebar&&<button className="scrim" aria-label="بستن منوی کناری" onClick={()=>setSidebar(false)}/>}
-  {historyMenuConversation&&<div ref={historyMenuRef} className="history-popover" role="menu" aria-label="گزینه‌های گفتگو" style={historyMenuPosition}><button role="menuitem" disabled={historyBusy!==null} onClick={()=>void togglePin(historyMenuConversation)}><span><Pin size={16}/></span>{historyMenuConversation.pinned?'برداشتن سنجاق':'سنجاق گفتگو'}</button><button role="menuitem" onClick={()=>{setEditing(historyMenuConversation.id);setEditTitle(historyMenuConversation.title);setHistoryMenu(null)}}><span><Pencil size={16}/></span>تغییر نام</button><button role="menuitem" className="danger" onClick={()=>{deleteTriggerRef.current=document.querySelector<HTMLElement>(`[data-history-trigger="${historyMenuConversation.id}"]`);setDeleteTarget(historyMenuConversation);setHistoryMenu(null)}}><span><Trash2 size={16}/></span>حذف گفتگو</button></div>}
+  {historyMenuConversation&&<div ref={historyMenuRef} className="history-popover" role="menu" aria-label="گزینه‌های گفتگو" style={historyMenuPosition}><button role="menuitem" onClick={()=>{void copyText(window.location.origin+chatPath(historyMenuConversation.id),'chat-link-'+historyMenuConversation.id);setHistoryMenu(null)}}><span><Link2 size={16}/></span>کپی لینک گفتگو</button><button role="menuitem" disabled={historyBusy!==null} onClick={()=>void togglePin(historyMenuConversation)}><span><Pin size={16}/></span>{historyMenuConversation.pinned?'برداشتن سنجاق':'سنجاق گفتگو'}</button><button role="menuitem" onClick={()=>{setEditing(historyMenuConversation.id);setEditTitle(historyMenuConversation.title);setHistoryMenu(null)}}><span><Pencil size={16}/></span>تغییر نام</button><button role="menuitem" className="danger" onClick={()=>{deleteTriggerRef.current=document.querySelector<HTMLElement>(`[data-history-trigger="${historyMenuConversation.id}"]`);setDeleteTarget(historyMenuConversation);setHistoryMenu(null)}}><span><Trash2 size={16}/></span>حذف گفتگو</button></div>}
   <WebSearchPanel open={webSearchOpen} onClose={closeWebSearch} onUseUrl={url=>{setWorkspace('chat');setPrompt('این وب‌سایت را بررسی کن: '+url);setWebSearch('off');setWebSearchOpen(false);window.setTimeout(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus(),0)}}/>
   {deleteTarget&&<div className="help-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget&&!historyBusy)setDeleteTarget(null)}}><section ref={deleteDialogRef} className="help-dialog delete-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-conversation-title"><button className="help-close" aria-label="بستن" onClick={()=>setDeleteTarget(null)} disabled={historyBusy!==null}><X size={20}/></button><div className="help-mark"><Trash2 size={24}/></div><h2 id="delete-conversation-title">این گفت‌وگو حذف شود؟</h2><p>«{deleteTarget.title}» و تمام پیام‌های آن حذف می‌شوند. این کار قابل برگشت نیست.</p><div className="delete-actions"><button className="delete-cancel" onClick={()=>setDeleteTarget(null)} disabled={historyBusy!==null}>انصراف</button><button className="delete-confirm" onClick={()=>void remove(deleteTarget)} disabled={historyBusy!==null}>{historyBusy?'در حال حذف...':'حذف گفتگو'}</button></div></section></div>}
   {toast&&<div className={"spectra-toast "+toast.kind} role="status" aria-live="polite"><span>{toast.kind==='success'?<Check size={17}/>:toast.kind==='error'?<X size={17}/>:<CircleHelp size={17}/>}</span>{toast.message}<button onClick={()=>setToast(null)} aria-label="بستن"><X size={16}/></button></div>}
   {auditHistoryOpen&&<div className="help-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget&&!auditDeleteBusy)setAuditHistoryOpen(false)}}><section ref={auditDialogRef} className="help-dialog audit-history-dialog" role="dialog" aria-modal="true" aria-labelledby="audit-history-title"><button className="help-close" onClick={()=>setAuditHistoryOpen(false)} aria-label="بستن" disabled={auditDeleteBusy}><X size={20}/></button><div className="help-mark"><History size={24}/></div><h2 id="audit-history-title">گزارش‌های ذخیره‌شده سایت</h2><p>نتیجه بررسی لینک‌ها اینجا نگهداری می‌شود؛ لازم نیست برای بازبینی دوباره سایت را اسکن کنی.</p><div className="audit-history-refresh"><span>{auditHistoryTotal>0?`${auditHistoryTotal} گزارش ذخیره‌شده`:''}</span><button type="button" onClick={()=>void loadAuditHistory()} disabled={auditHistoryBusy||auditDeleteBusy}><RefreshCw size={15}/> {auditHistoryBusy?'در حال به‌روزرسانی…':'به‌روزرسانی فهرست'}</button></div>{auditError&&<div className="audit-history-error" role="alert"><span>{auditError}</span><button type="button" onClick={()=>void loadAuditHistory()} disabled={auditHistoryBusy||auditDeleteBusy}>تلاش دوباره</button></div>}{auditDeleteTarget&&<div className="audit-delete-confirm" role="alert"><div><Trash2 size={19}/><b>{auditDeleteTarget.all?'همه گزارش‌ها حذف شوند؟':auditDeleteTarget.ids.length===1?'این گزارش حذف شود؟':`${auditDeleteTarget.ids.length} گزارش حذف شوند؟`}</b></div><p>این کار قابل برگشت نیست و تصاویر وابسته نیز حذف می‌شوند.</p><div><button type="button" onClick={()=>setAuditDeleteTarget(null)} disabled={auditDeleteBusy}>انصراف</button><button type="button" className="danger" disabled={auditDeleteBusy} onClick={()=>void deleteSelectedAudits()}>{auditDeleteBusy?'در حال حذف…':'تأیید حذف'}</button></div></div>}{auditHistoryBusy?<p className="audit-history-loading" role="status"><History size={18}/> در حال بارگذاری گزارش‌ها…</p>:auditHistory.length?<><div className="audit-history-toolbar"><label><input type="checkbox" checked={selectedAuditIds.length===auditHistory.length&&auditHistory.length>0} onChange={e=>setSelectedAuditIds(e.target.checked?auditHistory.map(x=>x.id):[])} disabled={auditDeleteBusy}/> انتخاب همه در این صفحه</label><div><button disabled={!selectedAuditIds.length||auditDeleteBusy} onClick={()=>requestAuditDelete(selectedAuditIds)}><Trash2 size={15}/> حذف انتخاب‌شده‌ها ({selectedAuditIds.length})</button><button disabled={auditDeleteBusy} onClick={()=>requestAuditDelete([],true)}><Trash2 size={15}/> حذف همه {auditHistoryTotal>0?`(${auditHistoryTotal})`:''}</button></div></div><div className="audit-history-list">{auditHistory.map(item=><article key={item.id}><label className="audit-select"><input type="checkbox" aria-label={'انتخاب '+(item.page_title||item.submitted_url||item.id)} checked={selectedAuditIds.includes(item.id)} onChange={()=>toggleAuditSelection(item.id)} disabled={auditDeleteBusy}/></label><div><b>{item.page_title||item.final_url||item.submitted_url}</b><small dir="ltr">{item.final_url||item.submitted_url}</small><small><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString('fa-IR')}</time> · HTTP {item.http_status??'-'}{item.status==='failed'?' · ناموفق':''}</small></div><div className="audit-row-actions"><button onClick={()=>void reopenAudit(item.id)} disabled={item.status!=='completed'||auditDeleteBusy}><FolderOpen size={16}/> باز کردن</button><button type="button" className="audit-row-delete" aria-label={'حذف گزارش '+(item.page_title||item.submitted_url||item.id)} title="حذف این گزارش" onClick={()=>requestAuditDelete([item.id])} disabled={auditDeleteBusy}><Trash2 size={17}/></button></div></article>)}</div></>:!auditError?<p className="audit-history-empty"><FolderOpen size={22}/> گزارشی ذخیره نشده است.</p>:null}<button className="help-primary" onClick={()=>setAuditHistoryOpen(false)} disabled={auditDeleteBusy}>بستن</button></section></div>}
-  {helpOpen&&<div className="help-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setHelpOpen(false)}}><section className="help-dialog" role="dialog" aria-modal="true" aria-labelledby="workspace-help-title"><button className="help-close" onClick={()=>setHelpOpen(false)} aria-label="بستن"><X size={20}/></button><div className="help-mark"><CircleHelp size={24}/></div><h2 id="workspace-help-title">{workspace==='chat'?'راهنمای دستیار هوشمند':workspace==='prospects'?'راهنمای مشتریان بالقوه':'راهنمای حافظه راهبردی و تحلیل نتایج'}</h2>{workspace==='chat'?<><p>این بخش نقطه شروع کار توست. لازم نیست همه ابزارهای دیگر را دستی مدیریت کنی.</p><ul><li><b>لینک سایت:</b> آدرس را وارد کن و از گزینه «تحلیل سایت» برای بررسی واقعی صفحات و شواهد استفاده کن.</li><li><b>تصویر و فایل:</b> اسکرین‌شات، PDF یا سند را پیوست کن؛ برای ساخت خروجی واقعی، «یک PDF بساز: ...» یا «یک تصویر ساده بساز: ...» بنویس. تصویر واقع‌گرایانه فقط با دسترسی رایگان تأییدشده مدل تصویری ممکن است.</li><li><b>تحلیل:</b> از دستیار بخواه یافته‌ها را اولویت‌بندی کند، اثر تجاری را توضیح دهد و قدم بعدی را پیشنهاد کند.</li><li><b>جست‌وجوی وب:</b> برای خبر و اطلاعات تازه، از دکمه بالای صفحه یا حالت وب در پایین گفتگو استفاده کن؛ منابع با لینک نمایش داده می‌شوند.</li><li><b>تغییر مدل:</b> تاریخچه و فایل‌های همین گفتگو حفظ می‌شوند؛ فقط سطح رایگان رسمی یا دسترسی رایگان تأییدشده حساب و فهرست زنده قابل انتخاب‌اند. Grok و Luna بدون تأیید رایگان بودن حساب فعال نمی‌شوند.</li><li><b>Think:</b> برای بررسی عمیق‌تر، این حالت را روشن کن؛ فقط نتیجه و دلایل قابل بررسی نمایش داده می‌شود، نه فرآیند خصوصی فکر کردن.</li><li><b>محدودیت:</b> نتیجه باید به شواهد متصل باشد؛ تصمیم و ارسال پیام خارجی با تأیید توست.</li></ul></>:workspace==='prospects'?<><p>این قسمت دفترچه پرونده شرکت‌هایی است که احتمال دارد به مشتری VORNEX تبدیل شوند.</p><ul><li><b>پرونده:</b> نام شرکت و وب‌سایت را ثبت کن؛ در صورت داشتن لینک، تحلیل سایت را اجرا کن.</li><li><b>شواهد:</b> اطلاعات از سایت یا منبع عمومی را با URL ثبت کن؛ ادعاهای بدون منبع قابل اتکا نیستند.</li><li><b>یافته‌ها:</b> مشکلات فنی مشاهده‌شده و اثر احتمالی آن‌ها بر کسب‌وکار را نگه دار.</li><li><b>هوش شرکت:</b> استخراج اطلاعات از شواهد انتخاب‌شده، پیشنهاد اولیه می‌سازد؛ قبل از پذیرش بررسی کن.</li><li><b>ارتباط و نتیجه:</b> پیش‌نویس پیام، تعامل‌ها و نتیجه واقعی را ثبت کن. هیچ پیامی خودکار ارسال نمی‌شود.</li></ul></>:<><p>این بخش قرار است به‌مرور تجربه جذب مشتری را ثبت کند؛ لازم نیست برای هر کار روزمره چیزی وارد کنی.</p><ul><li><b>پروفایل VORNEX:</b> خدمات و مهارت‌های واقعی را مشخص می‌کند تا دستیار چیزی را به‌اشتباه به تو نسبت ندهد.</li><li><b>حافظه راهبردی:</b> فقط درس‌هایی را ثبت کن که از تجربه واقعی جذب مشتری به دست آمده‌اند؛ مثلاً کدام منبع لید باکیفیت‌تری داشته است.</li><li><b>تحلیل نتایج:</b> آمار قراردادهای برده/باخته و پاسخ‌ها را از داده‌های ثبت‌شده جمع می‌کند؛ علت موفقیت را بدون شواهد اثبات نمی‌کند.</li><li><b>اگر هنوز داده نداری:</b> این قسمت را خالی بگذار؛ برای استفاده از دستیار لازم نیست فعلاً دستی آن را پر کنی.</li></ul></>}<button className="help-primary" onClick={()=>setHelpOpen(false)}>متوجه شدم</button></section></div>}
+  {helpOpen&&<div className="help-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setHelpOpen(false)}}><section className="help-dialog" role="dialog" aria-modal="true" aria-labelledby="workspace-help-title"><button className="help-close" onClick={()=>setHelpOpen(false)} aria-label="بستن"><X size={20}/></button><div className="help-mark"><CircleHelp size={24}/></div><h2 id="workspace-help-title">{workspace==='chat'?'راهنمای دستیار هوشمند':workspace==='prospects'?'راهنمای مشتریان بالقوه':'راهنمای حافظه راهبردی و تحلیل نتایج'}</h2>{workspace==='chat'?<><p>این بخش نقطه شروع کار توست. لازم نیست همه ابزارهای دیگر را دستی مدیریت کنی.</p><ul><li><b>لینک سایت:</b> آدرس را وارد کن و از گزینه «تحلیل سایت» برای بررسی واقعی صفحات و شواهد استفاده کن.</li><li><b>تصویر و فایل:</b> اسکرین‌شات، PDF یا سند را پیوست کن؛ برای ساخت خروجی، «یک PDF بساز: ...» بنویس یا از بخش «تولید تصویر» یک مدل تصویری انتخاب کن.</li><li><b>تحلیل:</b> از دستیار بخواه یافته‌ها را اولویت‌بندی کند، اثر تجاری را توضیح دهد و قدم بعدی را پیشنهاد کند.</li><li><b>جست‌وجوی وب:</b> برای خبر و اطلاعات تازه، از دکمه بالای صفحه یا حالت وب در پایین گفتگو استفاده کن؛ منابع با لینک نمایش داده می‌شوند.</li><li><b>تغییر مدل:</b> تاریخچه و فایل‌های همین گفتگو حفظ می‌شوند؛ مدل‌های Gemini، OpenAI و Grok قابل انتخاب‌اند و از کلید ارائه‌دهنده در سرور استفاده می‌کنند.</li><li><b>لینک گفتگو:</b> هر گفتگو آدرس مخصوص خود را دارد؛ می‌توانی همان آدرس را در تب‌های دیگر باز کنی یا از منوی گفتگو کپی کنی.</li><li><b>Think:</b> برای بررسی عمیق‌تر، این حالت را روشن کن؛ فقط نتیجه و دلایل قابل بررسی نمایش داده می‌شود، نه فرآیند خصوصی فکر کردن.</li><li><b>محدودیت:</b> نتیجه باید به شواهد متصل باشد؛ تصمیم و ارسال پیام خارجی با تأیید توست.</li></ul></>:workspace==='prospects'?<><p>این قسمت دفترچه پرونده شرکت‌هایی است که احتمال دارد به مشتری VORNEX تبدیل شوند.</p><ul><li><b>پرونده:</b> نام شرکت و وب‌سایت را ثبت کن؛ در صورت داشتن لینک، تحلیل سایت را اجرا کن.</li><li><b>شواهد:</b> اطلاعات از سایت یا منبع عمومی را با URL ثبت کن؛ ادعاهای بدون منبع قابل اتکا نیستند.</li><li><b>یافته‌ها:</b> مشکلات فنی مشاهده‌شده و اثر احتمالی آن‌ها بر کسب‌وکار را نگه دار.</li><li><b>هوش شرکت:</b> استخراج اطلاعات از شواهد انتخاب‌شده، پیشنهاد اولیه می‌سازد؛ قبل از پذیرش بررسی کن.</li><li><b>ارتباط و نتیجه:</b> پیش‌نویس پیام، تعامل‌ها و نتیجه واقعی را ثبت کن. هیچ پیامی خودکار ارسال نمی‌شود.</li></ul></>:<><p>این بخش قرار است به‌مرور تجربه جذب مشتری را ثبت کند؛ لازم نیست برای هر کار روزمره چیزی وارد کنی.</p><ul><li><b>پروفایل VORNEX:</b> خدمات و مهارت‌های واقعی را مشخص می‌کند تا دستیار چیزی را به‌اشتباه به تو نسبت ندهد.</li><li><b>حافظه راهبردی:</b> فقط درس‌هایی را ثبت کن که از تجربه واقعی جذب مشتری به دست آمده‌اند؛ مثلاً کدام منبع لید باکیفیت‌تری داشته است.</li><li><b>تحلیل نتایج:</b> آمار قراردادهای برده/باخته و پاسخ‌ها را از داده‌های ثبت‌شده جمع می‌کند؛ علت موفقیت را بدون شواهد اثبات نمی‌کند.</li><li><b>اگر هنوز داده نداری:</b> این قسمت را خالی بگذار؛ برای استفاده از دستیار لازم نیست فعلاً دستی آن را پر کنی.</li></ul></>}<button className="help-primary" onClick={()=>setHelpOpen(false)}>متوجه شدم</button></section></div>}
   <main className="main-panel">
    <header className="topbar"><button className="menu-button" aria-label="باز کردن منوی کناری" onClick={()=>setSidebar(true)}><Menu size={21}/></button><div className="breadcrumbs"><span>Workspace</span><i>/</i><b>{workspace==='chat'?'دستیار هوشمند':workspace==='prospects'?'مشتریان بالقوه':'حافظه راهبردی و تحلیل نتایج'}</b></div><button className="workspace-help" onClick={()=>setHelpOpen(true)} aria-label="راهنمای این بخش" title="راهنمای این بخش"><CircleHelp size={18}/></button><button className="web-search-button" onClick={()=>setWebSearchOpen(true)}><span><Search size={17}/></span> جست‌وجوی وب</button><button className="audit-history-button" onClick={()=>void openAuditHistory()}><FolderOpen size={17}/> گزارش‌ها</button><div className="top-status"><span className="status-dot"/> متصل <div className="user-avatar">{authUser?.slice(0,1).toUpperCase()||'V'}</div><button className="logout-button" onClick={()=>void signOut()}><LogOut size={15}/> خروج</button></div></header>
    {workspace==='prospects'?<div className="workspace-scroll"><Prospects/></div>:workspace==='strategy'?<div className="workspace-scroll"><Strategy/></div>:<section className="chat-scroll">
@@ -844,25 +945,14 @@ function App() {
       <div className="welcome-url-copy"><b><Globe2 size={18}/> تحلیل یک وب‌سایت را شروع کن</b><span>لینک سایت را وارد کن؛ SPECTRA صفحات عمومی را بررسی می‌کند و فرصت‌های مستند را گزارش می‌دهد.</span></div>
       <div className="welcome-url-input"><input dir="ltr" type="url" inputMode="url" placeholder="https://company.com" value={quickUrl} onChange={e=>setQuickUrl(e.target.value)}/><button type="submit" disabled={!/^https?:\/\//i.test(quickUrl.trim())||aiReviewBusy||busy}>{aiReviewBusy?'در حال بررسی...':'شروع تحلیل سایت'}<ArrowLeft size={15}/></button></div></form>
      <div className="capabilities"><span><Search size={15}/> تحقیق و تحلیل</span><i/><span><ShieldCheck size={15}/> مبتنی بر شواهد</span><i/><span><Sparkles size={15}/> چندرسانه‌ای</span></div>
-     <div className="starter-grid">{starter.map(({icon:Icon,title,description})=><button key={title} className={title==='جست‌وجوی وب'?'starter-search':''} onClick={()=>{if(title==='جست‌وجوی وب'){setWebSearch('on');setWebSearchOpen(true)}else if(title==='فایل، PDF و تصویر'){fileRef.current?.click()}else applyStarter(description)}}><span className="starter-icon"><Icon size={20}/></span><span className="starter-copy"><b>{title}</b><small>{description}</small></span><i><ChevronLeft size={19}/></i></button>)}</div><div className="welcome-secondary-actions"><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک PDF بساز: ')}><FileText size={14}/> ساخت PDF</button><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک تصویر ساده بساز: ')}><Image size={14}/> ساخت تصویر ساده</button><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک پیام حرفه‌ای لینکدین بر اساس اطلاعات واقعی مخاطب بنویس.')}><MessageSquare size={14}/> پیام لینکدین</button></div>
-    </div>:<div className="conversation"><div className="conversation-title"><span><MessageSquare size={17}/> گفتگوی جاری <i><Sparkles size={14}/></i></span><small>{messages.length} پیام · حافظه فقط همین گفتگو</small></div>{messages.map(m=><article className={'message '+m.role} key={m.id}><div className="message-avatar" aria-hidden="true">{m.role==='assistant'?<Sparkles size={18}/>: (authUser?.slice(0,1).toUpperCase()||'V')}</div><div className="message-content"><div className="message-label"><b>{m.role==='assistant'?'SPECTRA':'شما'}</b>{m.role==='assistant'&&<small>{m.model?modelName(m.model,models):m.provider==='local'?'ابزار محلی SPECTRA':'مدل نامشخص'}</small>}{m.role==='assistant'&&m.thinking_mode&&<span className="thinking-badge"><BrainCircuit size={13}/> Think</span>}{m.created_at&&<time dateTime={m.created_at}>{formatMessageTime(m.created_at)}</time>}</div><Suspense fallback={<div className="markdown-loading">در حال آماده‌سازی نمایش متن...</div>}><ChatMarkdown text={m.text} copyText={copyText} copiedAction={copiedAction}/></Suspense>{m.role==='assistant'&&m.sources&&m.sources.length>0&&<details className="message-sources"><summary><span><Globe2 size={16}/> منابع وب <small>{m.sources.length}</small></span><ChevronDown size={17}/></summary><ul>{m.sources.filter(source=>safeSourceUrl(source.url)).map(source=><li key={source.url}><a href={safeSourceUrl(source.url)} target="_blank" rel="noopener noreferrer"><b>{source.title}</b><small dir="ltr">{sourceHost(source.url)} <ArrowUpRight size={13}/></small></a><span className="source-evidence">{source.authority==='official'?'منبع رسمی · ':''}{sourceEvidenceLabel(source)}</span></li>)}</ul></details>}{m.role==='assistant'&&m.search_info?.state==='unavailable'&&<p className="search-unavailable">جست‌وجوی زنده در دسترس نبود؛ این پاسخ بر منابع زنده تأیید نشده است.</p>}{m.role==='assistant'&&m.search_info?.state==='no_results'&&<p className="search-unavailable">جست‌وجو انجام شد، اما منبع مرتبطی پیدا نشد؛ اطلاعات تازه تأیید نشده‌اند.</p>}{m.role==='assistant'&&m.text&&<div className="message-actions"><button type="button" onClick={()=>void copyText(m.text,m.id)}>{copiedAction===m.id?<Check size={14}/>:<Copy size={14}/>} {copiedAction===m.id?'کپی شد':'کپی پاسخ'}</button></div>}{m.file_items?.length?m.file_items.map(file=><button type="button" className="message-file" key={file.id} onClick={()=>void downloadFile(file)}><FileText size={15}/><span>{file.name}</span><Download size={14}/></button>):m.files?.map(f=><div className="message-file" key={f}><FileText size={15}/> {f}</div>)}{m.artifacts?.map(file=><div className="message-artifact" key={file.id}><span className="artifact-icon">{file.kind==='image'?<Image size={21}/>:<FileText size={21}/>}</span><div><b>{file.name}</b><small>{file.kind==='image'?'تصویر':'PDF'} · {Math.max(1,Math.ceil(file.size/1024))} KB{file.source==='local'?' · ابزار محلی':''}</small></div><button type="button" onClick={()=>void downloadFile(file)}><Download size={16}/> دانلود</button></div>)}</div></article>)}{busy&&(messages[messages.length-1]?.role==='user'||!messages[messages.length-1]?.text)&&<article className="message assistant"><div className="message-avatar"><Sparkles size={18}/></div><div className="message-content"><div className="message-label">SPECTRA</div><div className="typing"><i/><i/><i/><span>{webSearch==='on'||messages[messages.length-1]?.search_info?.state==='searching'?'در حال جست‌وجو و آماده‌سازی پاسخ':thinking?'در حال بررسی عمیق‌تر و آماده‌سازی پاسخ':'در حال تحلیل و آماده‌سازی پاسخ'}</span></div></div></article>}<div ref={bottomRef}/></div>}
+     <div className="starter-grid">{starter.map(({icon:Icon,title,description})=><button key={title} className={title==='جست‌وجوی وب'?'starter-search':''} onClick={()=>{if(title==='جست‌وجوی وب'){setWebSearch('on');setWebSearchOpen(true)}else if(title==='تولید تصویر'){enterImageMode()}else applyStarter(description)}}><span className="starter-icon"><Icon size={20}/></span><span className="starter-copy"><b>{title}</b><small>{description}</small></span><i><ChevronLeft size={19}/></i></button>)}</div><div className="welcome-secondary-actions"><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک PDF بساز: ')}><FileText size={14}/> ساخت PDF</button><button type="button" className="welcome-secondary" onClick={()=>fileRef.current?.click()}><Paperclip size={14}/> افزودن فایل</button><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک پیام حرفه‌ای لینکدین بر اساس اطلاعات واقعی مخاطب بنویس.')}><MessageSquare size={14}/> پیام لینکدین</button></div>
+    </div>:<div className="conversation"><div className="conversation-title"><span><MessageSquare size={17}/> گفتگوی جاری <i><Sparkles size={14}/></i></span><div className="conversation-tools"><small>{messages.length} پیام · حافظه فقط همین گفتگو</small>{current&&<button type="button" aria-label="کپی لینک گفتگو" title="کپی لینک گفتگو" onClick={()=>void copyText(window.location.origin+chatPath(current),'current-chat-link')}>{copiedAction==='current-chat-link'?<Check size={15}/>:<Link2 size={15}/>}</button>}</div></div>{messages.map(m=><article className={'message '+m.role} key={m.id}><div className="message-avatar" aria-hidden="true">{m.role==='assistant'?<Sparkles size={18}/>: (authUser?.slice(0,1).toUpperCase()||'V')}</div><div className="message-content"><div className="message-label"><b>{m.role==='assistant'?'SPECTRA':'شما'}</b>{m.role==='assistant'&&<small>{m.model?modelName(m.model,[...models,...imageModels]):m.provider==='local'?'ابزار محلی SPECTRA':'مدل نامشخص'}</small>}{m.role==='assistant'&&m.thinking_mode&&<span className="thinking-badge"><BrainCircuit size={13}/> Think</span>}{m.created_at&&<time dateTime={m.created_at}>{formatMessageTime(m.created_at)}</time>}</div><Suspense fallback={<div className="markdown-loading">در حال آماده‌سازی نمایش متن...</div>}><ChatMarkdown text={m.text} copyText={copyText} copiedAction={copiedAction}/></Suspense>{m.role==='assistant'&&m.sources&&m.sources.length>0&&<details className="message-sources"><summary><span><Globe2 size={16}/> منابع وب <small>{m.sources.length}</small></span><ChevronDown size={17}/></summary><ul>{m.sources.filter(source=>safeSourceUrl(source.url)).map(source=><li key={source.url}><a href={safeSourceUrl(source.url)} target="_blank" rel="noopener noreferrer"><b>{source.title}</b><small dir="ltr">{sourceHost(source.url)} <ArrowUpRight size={13}/></small></a><span className="source-evidence">{source.authority==='official'?'منبع رسمی · ':''}{sourceEvidenceLabel(source)}</span></li>)}</ul></details>}{m.role==='assistant'&&m.search_info?.state==='unavailable'&&<p className="search-unavailable">جست‌وجوی زنده در دسترس نبود؛ این پاسخ بر منابع زنده تأیید نشده است.</p>}{m.role==='assistant'&&m.search_info?.state==='no_results'&&<p className="search-unavailable">جست‌وجو انجام شد، اما منبع مرتبطی پیدا نشد؛ اطلاعات تازه تأیید نشده‌اند.</p>}{m.role==='assistant'&&m.text&&<div className="message-actions"><button type="button" onClick={()=>void copyText(m.text,m.id)}>{copiedAction===m.id?<Check size={14}/>:<Copy size={14}/>} {copiedAction===m.id?'کپی شد':'کپی پاسخ'}</button></div>}{m.file_items?.length?m.file_items.map(file=><button type="button" className="message-file" key={file.id} onClick={()=>void downloadFile(file)}><FileText size={15}/><span>{file.name}</span><Download size={14}/></button>):m.files?.map(f=><div className="message-file" key={f}><FileText size={15}/> {f}</div>)}{m.artifacts?.map(file=><div className="message-artifact" key={file.id}><span className="artifact-icon">{file.kind==='image'?<Image size={21}/>:<FileText size={21}/>}</span><div><b>{file.name}</b><small>{file.kind==='image'?'تصویر':'PDF'} · {Math.max(1,Math.ceil(file.size/1024))} KB{file.source==='local'?' · ابزار محلی':''}</small></div><button type="button" onClick={()=>void downloadFile(file)}><Download size={16}/> دانلود</button></div>)}</div></article>)}{busy&&(messages[messages.length-1]?.role==='user'||!messages[messages.length-1]?.text)&&<article className="message assistant"><div className="message-avatar"><Sparkles size={18}/></div><div className="message-content"><div className="message-label">SPECTRA</div><div className="typing"><i/><i/><i/><span>{webSearch==='on'||messages[messages.length-1]?.search_info?.state==='searching'?'در حال جست‌وجو و آماده‌سازی پاسخ':thinking?'در حال بررسی عمیق‌تر و آماده‌سازی پاسخ':'در حال تحلیل و آماده‌سازی پاسخ'}</span></div></div></article>}<div ref={bottomRef}/></div>}
    </section>}
    {workspace==='chat'&&<footer className="composer-area">
     {error&&<div className="error-box">{error}</div>}
     {files.length>0&&<div className="file-queue">{files.map((f,i)=><div key={f.name+i}><FileText size={15}/> {f.name}<button aria-label={'حذف '+f.name} onClick={()=>setFiles(v=>v.filter((_,n)=>n!==i))}><X size={14}/></button></div>)}</div>}
-    <div className="composer-tools"><div className="model-picker-wrap"><button className={'model-picker '+(modelOpen?'open':'')} aria-expanded={modelOpen} aria-haspopup="dialog" disabled={busy} onClick={()=>{if(!modelOpen){const active=models.find(m=>m.id===model);if(active?.provider==='openai'||active?.provider==='gemini'||active?.provider==='xai')setModelProvider(active.provider);setModelGroup('all')}setModelOpen(v=>!v)}}><span className="model-spark"><Sparkles size={15}/></span><span>مدل</span><b>{modelName(model,models)}</b><i aria-hidden="true"><ChevronDown size={15}/></i></button>{modelOpen&&<div ref={modelMenuRef} className="model-menu" role="dialog" aria-label="انتخاب مدل">
-      <div className="model-menu-title"><div><b>انتخاب مدل</b><small>نمایش همه مدل‌ها؛ انتخاب فقط با دسترسی رایگان تأییدشده</small></div><button aria-label="بستن انتخاب مدل" onClick={()=>setModelOpen(false)}><X size={18}/></button></div>
-      <div className="model-tabs model-provider-tabs"><button className={modelProvider==='gemini'?'active':''} onClick={()=>{setModelProvider('gemini');setModelGroup('all')}}><Sparkles size={14}/> Gemini</button><button className={modelProvider==='openai'?'active':''} onClick={()=>{setModelProvider('openai');setModelGroup('all')}}>OpenAI / GPT</button><button className={modelProvider==='xai'?'active':''} onClick={()=>{setModelProvider('xai');setModelGroup('all')}}>Grok / xAI</button></div><div className="model-tabs model-category-tabs">{visibleModelGroups.map(g=><button key={g.id} className={modelGroup===g.id?'active':''} onClick={()=>setModelGroup(g.id)}>{g.label}</button>)}</div>
-      {modelLoading&&<div className="model-empty"><b>در حال دریافت فهرست زنده…</b><span>مدل‌های شناخته‌شده همچنان در پایین قابل مشاهده‌اند.</span></div>}
-      {!modelLoading&&modelCatalogueError&&<div className="model-empty"><b>فهرست زنده در دسترس نیست</b><span>مدل‌های شناخته‌شده نمایش داده می‌شوند؛ برای تأیید دسترسی دوباره تلاش کن.</span><button type="button" className="model-retry" onClick={()=>void loadModels()}><RefreshCw size={13}/> تلاش دوباره</button></div>}
-      {!modelLoading&&modelProvider==='gemini'&&providerStatus[modelProvider]?.configured===false&&<div className="model-empty"><b>کلید Gemini تنظیم نشده</b><span>مدل‌های زیر برای مشاهده هستند؛ تا تأیید فهرست زنده حساب قابل انتخاب نیستند.</span></div>}
-      {!modelLoading&&modelProvider==='gemini'&&providerStatus[modelProvider]?.configured===true&&!providerModels.some(modelSelectable)&&<div className="model-empty"><b>مدل قابل انتخابی در فهرست زنده نیست</b><span>کلید تنظیم شده؛ مدل‌های شناخته‌شده همچنان برای مشاهده نمایش داده می‌شوند.</span></div>}
-      {modelProvider==='openai'&&<div className="model-empty"><b>{providerStatus.openai?.configured===true?'کلید OpenAI تنظیم شده است':providerStatus.openai?.configured===false?'کلید OpenAI تنظیم نشده است':'مدل‌های OpenAI / GPT'}</b><span>{providerStatus.openai?.configured&&providerStatus.openai.catalogue_models?'فهرست زنده دریافت شد؛ مدل‌های پولی بدون تأیید دسترسی رایگان حساب قابل انتخاب نیستند.':'مدل‌های GPT در این بخش نمایش داده می‌شوند؛ دسترسی ChatGPT یا Codex به‌تنهایی اعتبار API نیست.'}</span><a href="https://developers.openai.com/api/docs/models" target="_blank" rel="noopener noreferrer">منبع رسمی OpenAI <ArrowUpRight size={13}/></a></div>}
-      {modelProvider==='xai'&&<div className="model-empty"><b>{providerStatus.xai?.configured===true?'کلید xAI تنظیم شده است':providerStatus.xai?.configured===false?'کلید xAI تنظیم نشده است':'مدل‌های Grok / xAI'}</b><span>{providerStatus.xai?.configured&&providerStatus.xai.catalogue_models?'فهرست زنده دریافت شد؛ مدل‌های پولی بدون تأیید دسترسی رایگان حساب قابل انتخاب نیستند.':'مدل‌های Grok در این بخش نمایش داده می‌شوند؛ فهرست یا کلید به‌تنهایی رایگان بودن را ثابت نمی‌کند.'}</span></div>}
-      {filteredModels.length>0?filteredModels.map(m=><button key={m.id} className={'model-option '+(model===m.id?'chosen':'')+(!modelSelectable(m)?' unavailable':'')} disabled={!modelSelectable(m)} title={!modelSelectable(m)?m.pricing==='paid_api'?'نمایش اطلاعاتی؛ API پولی بدون تأیید دسترسی رایگان حساب.':'دسترسی رایگان یا فهرست زنده تأیید نشده است.':undefined} onClick={()=>chooseModel(m)}><span className="model-option-title"><b>{m.name}</b>{model===m.id&&<i><Check size={15}/></i>}</span><small className="model-option-id">{m.id}</small><small className="model-verification">{modelVerificationLabel(m)}</small><small className="model-pricing">{m.pricing==='account_entitlement'?'دسترسی رایگان حساب (تأیید مالک)':(m.pricing==='free'||m.pricing==='free_tier')&&m.pricing_verified===true?'سطح رایگان رسمی':m.pricing==='paid_api'?'API پولی؛ بدون تأیید رایگان':'قیمت و سهمیه تأیید نشده'}</small></button>):!modelLoading&&providerModels.length===0?<div className="model-empty"><b>مدلی برای این ارائه‌دهنده دریافت نشد</b><span>وضعیت اتصال و کلید API را بررسی کن.</span></div>:null}
-      <div className="model-menu-note">مدل‌های پولی فقط برای مشاهده هستند؛ بدون تأیید دسترسی رایگان حساب، درخواست پولی ارسال نمی‌شود. تاریخچه همین گفتگو حفظ می‌شود. <a href={modelProvider==='openai'?'https://developers.openai.com/api/docs/pricing':modelProvider==='xai'?'https://docs.x.ai/developers/pricing':'https://ai.google.dev/gemini-api/docs/pricing'} target="_blank" rel="noopener noreferrer">قیمت‌گذاری رسمی <ArrowUpRight size={12}/></a></div>
-     </div>}</div><div className="composer-options"><button type="button" className={'web-toggle '+webSearch} aria-pressed={webSearch==='on'} title="خودکار: برای اخبار و پرسش‌های تازه؛ روشن: جست‌وجوی اجباری؛ خاموش: بدون جست‌وجو" onClick={()=>setWebSearch(value=>value==='auto'?'on':value==='on'?'off':'auto')}><span><Globe2 size={15}/></span>{webSearch==='on'?'وب روشن':webSearch==='off'?'وب خاموش':'وب: خودکار'}</button><button type="button" className={'think-toggle '+(thinking?'active':'')} aria-pressed={thinking} aria-label="حالت Think" title={thinkingAvailable?'Think: بررسی عمیق‌تر و استدلال قابل بررسی؛ فکر خصوصی نمایش داده نمی‌شود.':'این مدل از حالت Think پشتیبانی نمی‌کند.'} disabled={busy||!thinkingAvailable} onClick={()=>setThinking(value=>!value)}><BrainCircuit size={16}/><span>Think</span>{thinking&&<i/>}</button><span className="model-hint">{modelAvailable?'حافظه فقط همین گفتگو':model?'مدل انتخاب‌شده در دسترس نیست':'ساخت PDF و تصویر ساده محلی فعال است'}</span></div></div>
-    {detectedUrl&&<div className="link-analysis-action"><span><Link2 size={15}/> لینک سایت شناسایی شد</span><button type="button" onClick={()=>void analyzeLink()} disabled={aiReviewBusy||busy}><Sparkles size={15}/>{aiReviewBusy?'در حال بررسی و تحلیل...':'تحلیل کامل سایت'}</button></div>}{aiReviewBusy&&auditProgress&&<div className="audit-progress audit-progress-compact" role="status" aria-live="polite"><div className="audit-progress-heading"><span>{auditProgress.message}</span><b>{auditProgress.percent}%</b></div><div className="audit-progress-track" dir="ltr"><i style={{width:`${auditProgress.percent}%`}}/></div><div className="audit-progress-meta"><span>{auditProgress.pages_completed!==undefined?`${auditProgress.pages_completed} صفحه بررسی‌شده`: 'در حال آماده‌سازی'}</span><span>{auditProgress.pages_total?`هدف: ${auditProgress.pages_total} صفحه`: 'تحلیل تجاری و جمع‌بندی'}</span></div>{auditProgress.current_url&&<small className="audit-progress-url" dir="ltr">{auditProgress.current_url}</small>}</div>}<form className="composer" onSubmit={send}><input ref={fileRef} type="file" multiple accept="image/png,image/jpeg,image/webp,application/pdf,.docx,.xlsx,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py,.sql" hidden onChange={addFiles}/><button type="button" className="attach-button" aria-label="افزودن فایل" title="افزودن فایل" onClick={()=>fileRef.current?.click()}><Paperclip size={20}/></button><textarea dir="auto" value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void send()}}} placeholder="پیام خود را بنویسید یا فایل و تصویر پیوست کنید..." rows={1}/><button className="send-button" type="submit" aria-label="ارسال پیام" title="ارسال پیام" disabled={busy||(!modelAvailable&&!localArtifact)||(!prompt.trim()&&!files.length)}><Send size={20} aria-hidden="true"/></button></form>
+    <div className="composer-tools"><ModelPicker open={modelOpen} busy={busy} model={model} models={models} imageModels={imageModels} section={modelProvider} loading={modelLoading} catalogueError={modelCatalogueError} menuRef={modelMenuRef} onToggle={()=>{if(!modelOpen&&model)setModelProvider(sectionForModel(model));setModelOpen(value=>!value)}} onClose={()=>setModelOpen(false)} onSection={setModelProvider} onChoose={chooseModel} onRetry={()=>void loadModels()}/><div className="composer-options"><button type="button" className={'image-mode-toggle '+(imageMode?'active':'')} aria-pressed={imageMode} onClick={()=>{if(imageMode){setModelProvider('image');setModelOpen(true)}else enterImageMode()}}><Image size={16}/> تولید تصویر</button><button type="button" className={'web-toggle '+webSearch} aria-pressed={webSearch==='on'} title="خودکار: برای اخبار و پرسش‌های تازه؛ روشن: جست‌وجوی اجباری؛ خاموش: بدون جست‌وجو" onClick={()=>setWebSearch(value=>value==='auto'?'on':value==='on'?'off':'auto')}><span><Globe2 size={15}/></span>{webSearch==='on'?'وب روشن':webSearch==='off'?'وب خاموش':'وب: خودکار'}</button><button type="button" className={'think-toggle '+(thinking?'active':'')} aria-pressed={thinking} aria-label="حالت Think" title={thinkingAvailable?'Think: بررسی عمیق‌تر و استدلال قابل بررسی؛ فکر خصوصی نمایش داده نمی‌شود.':'این مدل از حالت Think پشتیبانی نمی‌کند.'} disabled={busy||!thinkingAvailable} onClick={()=>setThinking(value=>!value)}><BrainCircuit size={16}/><span>Think</span>{thinking&&<i/>}</button><span className="model-hint">{imageMode?'تولید تصویر با مدل انتخاب‌شده':'حافظه فقط همین گفتگو'}</span></div></div>
+    {detectedUrl&&<div className="link-analysis-action"><span><Link2 size={15}/> لینک سایت شناسایی شد</span><button type="button" onClick={()=>void analyzeLink()} disabled={aiReviewBusy||busy}><Sparkles size={15}/>{aiReviewBusy?'در حال بررسی و تحلیل...':'تحلیل کامل سایت'}</button></div>}{aiReviewBusy&&auditProgress&&<div className="audit-progress audit-progress-compact" role="status" aria-live="polite"><div className="audit-progress-heading"><span>{auditProgress.message}</span><b>{auditProgress.percent}%</b></div><div className="audit-progress-track" dir="ltr"><i style={{width:`${auditProgress.percent}%`}}/></div><div className="audit-progress-meta"><span>{auditProgress.pages_completed!==undefined?`${auditProgress.pages_completed} صفحه بررسی‌شده`: 'در حال آماده‌سازی'}</span><span>{auditProgress.pages_total?`هدف: ${auditProgress.pages_total} صفحه`: 'تحلیل تجاری و جمع‌بندی'}</span></div>{auditProgress.current_url&&<small className="audit-progress-url" dir="ltr">{auditProgress.current_url}</small>}</div>}<form className="composer" onSubmit={send}><input ref={fileRef} type="file" multiple accept="image/png,image/jpeg,image/webp,application/pdf,.docx,.xlsx,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py,.sql" hidden onChange={addFiles}/>{!imageMode&&<button type="button" className="attach-button" aria-label="افزودن فایل" title="افزودن فایل" onClick={()=>fileRef.current?.click()}><Paperclip size={20}/></button>}<textarea dir="auto" value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void send()}}} placeholder={imageMode?'تصویری را که می‌خواهی بسازی توصیف کن...':'پیام خود را بنویسید یا فایل و تصویر پیوست کنید...'} rows={1}/><button className="send-button" type="submit" aria-label={imageMode?'تولید تصویر':'ارسال پیام'} title={imageMode?'تولید تصویر':'ارسال پیام'} disabled={busy||(!modelAvailable&&!localArtifact)||(!prompt.trim()&&(imageMode||!files.length))}><SendIcon/></button></form>
     <div className="composer-foot"><span>Enter برای ارسال · Shift + Enter برای خط جدید</span><span>پاسخ‌های هوش مصنوعی را در موارد مهم بررسی کن.</span></div>
    </footer>}
   </main>

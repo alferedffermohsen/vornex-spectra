@@ -1,4 +1,4 @@
-"""Real, local PDF and simple graphic generation; external images are opt-in only."""
+"""Real, local PDFs/simple graphics and explicit provider-backed image generation."""
 
 import io
 import os
@@ -13,7 +13,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
-from .catalogue import XAI_IMAGE_MODELS, account_entitlement
+from .catalogue import IMAGE_MODELS, candidate_image_models, image_model as supported_image_model, provider_for_model
 
 FONT_PATH = Path(__file__).parent / "assets" / "Vazirmatn-Regular.ttf"
 PERSIAN = re.compile(r"[\u0600-\u06ff]")
@@ -219,21 +219,54 @@ def image_bytes(title, content):
     return output.getvalue()
 
 
-def image_model():
-    requested = os.getenv("XAI_IMAGE_MODEL", "").strip()
-    if requested:
-        return requested if requested in XAI_IMAGE_MODELS and account_entitlement("xai", requested) else ""
-    return next((model for model in ("grok-imagine-image-2.0", "grok-imagine-image") if account_entitlement("xai", model)), "")
+def image_model(provider=None):
+    for name in (provider,) if provider else ("xai", "openai", "gemini"):
+        requested = os.getenv(name.upper() + "_IMAGE_MODEL", "").strip()
+        if requested and supported_image_model(name, requested):
+            return requested
+        if os.getenv(name.upper() + "_API_KEY", "").strip() and IMAGE_MODELS.get(name):
+            return IMAGE_MODELS[name][0][0]
+    return ""
 
 
 def image_capability():
     model = image_model()
-    return {"available": True, "local": True, "external": bool(model and os.getenv("XAI_API_KEY", "").strip()),
-            "external_model": model if model and os.getenv("XAI_API_KEY", "").strip() else None,
-            "limitations": "Local output supports simple graphics and charts; photorealistic generation requires a verified free external entitlement."}
+    return {"available": True, "local": True, "external": bool(model and os.getenv(provider_for_model(model).upper() + "_API_KEY", "").strip()),
+            "external_model": model if model and os.getenv(provider_for_model(model).upper() + "_API_KEY", "").strip() else None,
+            "models": candidate_image_models(),
+            "limitations": "Local output supports simple graphics and charts; AI image generation requires a configured provider API key."}
 
 
-def create_artifact(kind, prompt, source_text="", model_text=""):
+def _external_image(prompt, model):
+    from .exceptions import ProviderNotConfigured, ProviderRequestError, ProviderUnavailableError
+    from .providers.gemini import GeminiProvider
+    from .providers.openai import OpenAIProvider
+    from .providers.xai import XAIProvider
+    provider = provider_for_model(model)
+    if not provider or not supported_image_model(provider, model):
+        raise ProviderRequestError("این مدل تصویری پشتیبانی نمی‌شود.")
+    client = {"gemini": GeminiProvider, "openai": OpenAIProvider, "xai": XAIProvider}[provider]()
+    if not client.is_configured():
+        raise ProviderNotConfigured("کلید ارائه‌دهنده این مدل تصویری تنظیم نشده است.")
+    data = client.generate_image(prompt, model)
+    if not isinstance(data, bytes) or not data:
+        raise ProviderUnavailableError("مدل تصویری خروجی قابل دریافت برنگرداند.")
+    if len(data) > 12 * 1024 * 1024:
+        raise ProviderUnavailableError("تصویر برگشتی بیش از حد مجاز است.")
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.width * image.height > 40_000_000:
+                raise ProviderUnavailableError("ابعاد تصویر برگشتی بیش از حد مجاز است.")
+            image.verify()
+        with Image.open(io.BytesIO(data)) as image:
+            output = io.BytesIO()
+            image.convert("RGB").save(output, format="PNG", optimize=True)
+            return output.getvalue()
+    except (OSError, ValueError) as exc:
+        raise ProviderUnavailableError("تصویر برگشتی مدل معتبر نبود.") from exc
+
+
+def create_artifact(kind, prompt, source_text="", model_text="", image_model_id=""):
     title = _title(prompt, kind)
     content = _source_content(prompt, source_text, model_text)
     if kind == "pdf":
@@ -241,25 +274,11 @@ def create_artifact(kind, prompt, source_text="", model_text=""):
             return None, "برای ساخت PDF، متن موردنظر را بعد از دو نقطه بنویس یا فایل مبدا را پیوست کن."
         return {"name": "spectra-report.pdf", "mime_type": "application/pdf", "data": pdf_bytes(title, content), "kind": "pdf", "source": "local"}, "فایل PDF آماده شد و می‌توانی آن را دانلود کنی."
     if kind == "image":
+        if image_model_id:
+            data = _external_image(prompt, image_model_id)
+            return {"name": "spectra-image.png", "mime_type": "image/png", "data": data, "kind": "image", "source": image_model_id}, "تصویر آماده شد و می‌توانی آن را دانلود کنی."
         if ARTISTIC.search(prompt) and not re.search(r"از (?:این )?(?:متن|داده|فایل)|from (?:this )?(?:text|data|file)", prompt, re.I):
-            model = image_model()
-            if model and os.getenv("XAI_API_KEY", "").strip():
-                from .providers.xai import XAIProvider
-                data = XAIProvider().generate_image(prompt, model)
-                if len(data) > 12 * 1024 * 1024:
-                    from .exceptions import ProviderUnavailableError
-                    raise ProviderUnavailableError("تصویر برگشتی xAI بیش از حد مجاز است.")
-                with Image.open(io.BytesIO(data)) as image:
-                    if image.width * image.height > 40_000_000:
-                        from .exceptions import ProviderUnavailableError
-                        raise ProviderUnavailableError("ابعاد تصویر برگشتی xAI بیش از حد مجاز است.")
-                    image.verify()
-                with Image.open(io.BytesIO(data)) as image:
-                    output = io.BytesIO()
-                    image.convert("RGB").save(output, format="PNG", optimize=True)
-                    data = output.getvalue()
-                return {"name": "spectra-image.png", "mime_type": "image/png", "data": data, "kind": "image", "source": model}, "تصویر آماده شد و می‌توانی آن را دانلود کنی."
-            return None, "تصویر واقع‌گرایانه یا هنری با ابزار محلی ساخته نمی‌شود؛ برای این نوع تصویر، مدل تصویری با دسترسی رایگانِ تأییدشده لازم است. می‌توانم همین حالا کارت متنی، پوستر ساده یا نمودار بسازم."
+            return None, "برای ساخت تصویر هنری یا واقع‌گرایانه، از بخش «تولید تصویر» یک مدل تصویری انتخاب کن. برای کارت متنی، پوستر ساده یا نمودار هم می‌توانی همین‌جا درخواست بدهی."
         if not content:
             return None, "برای ساخت تصویر ساده، موضوع یا متن کارت را بنویس؛ برای نمودار هم نام هر بخش و عدد آن را بده."
         return {"name": "spectra-image.png", "mime_type": "image/png", "data": image_bytes(title, content), "kind": "image", "source": "local"}, "تصویر ساده آماده شد و می‌توانی آن را دانلود کنی."

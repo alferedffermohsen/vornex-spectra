@@ -1,0 +1,51 @@
+import { Check, ChevronDown, Image, RefreshCw, Sparkles, X } from 'lucide-react'
+import type { RefObject } from 'react'
+import { isImageModel, modelName, type Model } from './chatState'
+
+export type ModelSection = 'gemini' | 'openai' | 'xai' | 'image'
+
+const sections: { id: ModelSection; label: string }[] = [
+  { id: 'gemini', label: 'Gemini' },
+  { id: 'openai', label: 'OpenAI / GPT' },
+  { id: 'xai', label: 'Grok / xAI' },
+  { id: 'image', label: 'تولید تصویر' },
+]
+
+const providerLabel = (provider: string) => provider === 'openai' ? 'OpenAI' : provider === 'xai' ? 'Grok' : 'Gemini'
+
+type Props = {
+  open: boolean
+  busy: boolean
+  model: string
+  models: Model[]
+  imageModels: Model[]
+  section: ModelSection
+  loading: boolean
+  catalogueError: boolean
+  menuRef: RefObject<HTMLDivElement | null>
+  onToggle: () => void
+  onClose: () => void
+  onSection: (section: ModelSection) => void
+  onChoose: (model: Model) => void
+  onRetry: () => void
+}
+
+export default function ModelPicker({ open, busy, model, models, imageModels, section, loading, catalogueError, menuRef, onToggle, onClose, onSection, onChoose, onRetry }: Props) {
+  const all = [...models, ...imageModels]
+  const selected = all.find(item => item.id === model)
+  const visible = section === 'image' ? imageModels : models.filter(item => item.provider === section && !isImageModel(item))
+  return <div className="model-picker-wrap">
+    <button type="button" className={'model-picker ' + (open ? 'open' : '')} aria-expanded={open} aria-haspopup="dialog" disabled={busy} onClick={onToggle}>
+      <span className="model-spark">{selected && isImageModel(selected) ? <Image size={16}/> : <Sparkles size={16}/>}</span>
+      <span>{selected && isImageModel(selected) ? 'تولید تصویر' : 'مدل'}</span><b>{modelName(model, all)}</b><i aria-hidden="true"><ChevronDown size={15}/></i>
+    </button>
+    {open && <div ref={menuRef} className="model-menu" role="dialog" aria-label="انتخاب مدل">
+      <div className="model-menu-title"><b>انتخاب مدل</b><button type="button" aria-label="بستن انتخاب مدل" onClick={onClose}><X size={18}/></button></div>
+      <div className="model-tabs model-provider-tabs">{sections.map(item => <button type="button" key={item.id} className={section === item.id ? 'active' : ''} aria-pressed={section === item.id} onClick={() => onSection(item.id)}>{item.id === 'image' && <Image size={14}/>} {item.label}</button>)}</div>
+      {loading && <div className="model-empty model-loading" role="status">در حال دریافت فهرست زنده…</div>}
+      {!loading && catalogueError && <div className="model-empty"><span>فهرست زنده در دسترس نیست.</span><button type="button" className="model-retry" onClick={onRetry}><RefreshCw size={13}/> تلاش دوباره</button></div>}
+      <div className="model-list">{visible.map(item => <button type="button" key={item.id} className={'model-option ' + (model === item.id ? 'chosen' : '')} aria-pressed={model === item.id} title={item.id} onClick={() => onChoose(item)}><span className="model-option-title"><b>{item.name}</b>{section === 'image' && <small className="model-provider-badge">{providerLabel(item.provider)}</small>}</span>{model === item.id && <i aria-hidden="true"><Check size={17}/></i>}</button>)}</div>
+      {!visible.length && !loading && <div className="model-empty"><span>مدلی برای این بخش یافت نشد.</span></div>}
+    </div>}
+  </div>
+}

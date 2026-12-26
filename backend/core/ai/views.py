@@ -9,7 +9,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import FileResponse, JsonResponse, StreamingHttpResponse
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from .artifacts import artifact_intent, create_artifact, image_capability
-from .catalogue import CANDIDATES, candidate_models, group_for, model_allowed, model_metadata, provider_for_model, thinking_supported
+from .catalogue import CANDIDATES, candidate_image_models, candidate_models, chat_model, group_for, image_model, model_allowed, model_metadata, provider_for_model, thinking_supported
 from .context import build_prompt, conversation_context, live_clock, message_record
 from .exceptions import AIError, ProviderNotConfigured, ProviderUnavailableError
 from .files import prepare_upload
@@ -123,7 +123,7 @@ def _system_instruction_for(request, context=None, thinking_mode=False):
     instruction += ("\nThe application can inspect public URLs and run its separate search when requested or when current evidence is needed; "
                     "never claim browsing without supplied evidence. It can read uploaded files and create real downloadable PDFs and simple local graphics/charts. "
                     "For an explicit artifact request, provide useful content or a short brief; the application handles file creation and will attach the actual file. "
-                    "Do not claim that you created a file unless the application confirms it. Photorealistic image generation is not available unless a verified free external image entitlement is explicitly configured. "
+                    "Do not claim that you created a file unless the application confirms it. Photorealistic image generation is available through the separate image model selector when that provider is configured. "
                     "You cannot send messages, publish, change external accounts, access arbitrary private files, or execute arbitrary code. "
                     "Proactively suggest one concrete useful next action when relevant, but do not perform external actions without owner approval.")
     if thinking_mode:
@@ -195,11 +195,25 @@ def _request_payload(request):
         if key in ("web_search", "thinking_mode") and isinstance(item, bool):
             return item
         return item.strip() if isinstance(item, str) else ""
-    payload = {key: value(key) for key in ("prompt", "conversation_id", "model", "timezone", "web_search", "thinking_mode")}
+    payload = {key: value(key) for key in ("prompt", "conversation_id", "model", "image_model", "mode", "timezone", "web_search", "thinking_mode")}
     payload["thinking_mode"] = payload["thinking_mode"] is True or str(payload["thinking_mode"]).lower() in ("1", "true", "on", "yes")
-    if len(payload["model"]) > 100:
+    if payload["mode"] not in {"", "chat", "image"}:
+        raise ValueError("invalid_mode")
+    if len(payload["model"]) > 100 or len(payload["image_model"]) > 100:
         raise ValueError("model_not_available")
     return payload
+
+
+def _image_request(payload, conversation):
+    selected = payload.get("image_model") or payload.get("model") or (conversation.selected_model if conversation else "")
+    if payload.get("mode") == "image" or image_model(provider_for_model(selected), selected):
+        if not selected or not image_model(provider_for_model(selected), selected):
+            from .artifacts import image_model as default_image
+            selected = default_image() or (candidate_image_models()[0]["id"] if candidate_image_models() else "")
+        if not selected or not image_model(provider_for_model(selected), selected):
+            raise ValueError("image_model_not_available")
+        return selected
+    return ""
 
 
 def _find_conversation(request, conversation_id):
@@ -225,9 +239,19 @@ def _selectable_models(router, live=None):
             continue
         provider = item.get("provider") or provider_for_model(item["id"])
         item = {**model_metadata(provider, item["id"]), **item}
-        if model_allowed(item):
+        if chat_model(provider, item["id"]) and model_allowed(item):
             result.append(item)
     return result
+
+
+def _configured_chat_provider(router, model):
+    if not model or not chat_model(provider_for_model(model), model):
+        return None
+    provider = router.provider_for_model(model)
+    name = getattr(provider, "name", "") if provider else ""
+    if isinstance(name, str) and name and name != provider_for_model(model):
+        return None
+    return provider
 
 
 def _default_model(router, models):
@@ -237,6 +261,20 @@ def _default_model(router, models):
         (item["id"] for item in models if item.get("group") == "recommended"),
         models[0]["id"] if models else "",
     )
+
+
+def _image_models(live):
+    items = {item["id"]: item for item in candidate_image_models()}
+    for item in live:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        model_id = item["id"]
+        provider = item.get("provider") or provider_for_model(model_id)
+        if not image_model(provider, model_id) or item.get("available", True) is False:
+            continue
+        items[model_id] = {**items.get(model_id, model_metadata(provider, model_id)), **item,
+                           "capability": "image", "available": True, "catalogue_source": "live_api", "verification_status": "catalogue_listed"}
+    return list(items.values())
 
 
 def _attachment_context(conversation, uploads, current_attachments):
@@ -258,10 +296,15 @@ def _attachment_context(conversation, uploads, current_attachments):
     return attachments, notes
 
 
-def _artifact_for_message(message, kind, prompt, attachments, model_text=""):
+def _artifact_for_message(message, kind, prompt, attachments, model_text="", image_model_id=""):
     source = "\n\n".join((item.text if item.mime_type == "application/pdf" else item.data.decode("utf-8", "replace")) for item in attachments
                          if item.mime_type.startswith("text/") or (item.mime_type == "application/pdf" and item.text))
-    artifact, notice = create_artifact(kind, prompt, source, model_text)
+    try:
+        artifact, notice = create_artifact(kind, prompt, source, model_text, image_model_id)
+    except Exception:
+        if not message.content.strip():
+            message.delete()
+        raise
     if not artifact:
         return [], notice
     stored = ChatAttachment(message=message, original_name=artifact["name"], mime_type=artifact["mime_type"], size=len(artifact["data"]))
@@ -293,7 +336,7 @@ def ai_status(request):
 def ai_capabilities(request):
     if _auth_required(request):
         return JsonResponse({"error": "authentication_required"}, status=401)
-    return JsonResponse({"capabilities": _capabilities(), "pricing_policy": "documented_free_tier_or_verified_account_entitlement"})
+    return JsonResponse({"capabilities": _capabilities(), "pricing_policy": "provider_account"})
 
 
 @require_GET
@@ -304,12 +347,13 @@ def ai_models(request):
     live = router.all_models()
     models = _selectable_models(router, live)
     default = _default_model(router, models)
+    image_models = _image_models(live)
     provider_names = dict.fromkeys((*CANDIDATES, *router.registry))
     providers = {}
     for name in provider_names:
         provider = router._provider(name) if name in router.registry else None
         configured = bool(provider and provider.is_configured())
-        live_count = sum(1 for item in live if isinstance(item, dict) and (item.get("provider") or provider_for_model(item.get("id"))) == name)
+        live_count = sum(1 for item in live if isinstance(item, dict) and (item.get("provider") or provider_for_model(item.get("id"))) == name and not image_model(name, item.get("id")))
         providers[name] = {"configured": configured, "selectable_models": sum(1 for item in models if item.get("provider") == name),
                            "catalogue_models": live_count, "catalogue_status": "available" if live_count else "unavailable" if configured else "not_configured"}
     selectable_ids = {item["id"] for item in models}
@@ -320,21 +364,26 @@ def ai_models(request):
             continue
         model_id = item["id"]
         provider = item.get("provider") or provider_for_model(model_id)
-        if provider not in providers:
+        if provider not in providers or not chat_model(provider, model_id):
             continue
         metadata = {**model_metadata(provider, model_id, group=group_for(provider, model_id)), **item}
-        availability = "catalogue_listed_paid" if metadata.get("pricing") in {"paid_api", "paid"} else "catalogue_listed_unverified"
-        catalogue[model_id] = {**catalogue.get(model_id, {}), **metadata, "available": False,
-                               "catalogue_source": "live_api", "verification_status": "catalogue_listed", "availability": availability}
+        catalogue[model_id] = {**catalogue.get(model_id, {}), **metadata, "available": True,
+                               "catalogue_source": "live_api", "verification_status": "catalogue_listed", "availability": "catalogue_listed"}
+    from .artifacts import image_model as default_image
+    preferred_image = default_image()
+    if not preferred_image:
+        preferred_image = next((item["id"] for item in image_models if providers.get(item["provider"], {}).get("configured")), image_models[0]["id"] if image_models else "")
     return JsonResponse({
         "default_model": default,
+        "default_image_model": preferred_image,
         "models": models,
         "catalogue": list(catalogue.values()),
-        "catalog_status": "api_key_catalogue" if models else ("catalogue_listed_no_selectable" if live else "catalogue_unavailable" if any(p["configured"] for p in providers.values()) else "no_configured_models"),
+        "image_models": image_models,
+        "catalog_status": "api_key_catalogue" if models else ("catalogue_unavailable" if any(p["configured"] for p in providers.values()) else "no_configured_models"),
         "providers": providers,
-        "capabilities": {"chat": {"available": bool(models)}, "search": search_capability(),
+        "capabilities": {"chat": {"available": bool(models) or any(p["configured"] for p in providers.values())}, "search": search_capability(),
                          "thinking": {"available": any(item.get("thinking_supported") for item in models)}, **_capabilities()},
-        "pricing_policy": "documented_free_tier_or_verified_account_entitlement",
+        "pricing_policy": "provider_account",
     })
 
 
@@ -362,9 +411,9 @@ def conversation_from_audit(request):
     summary=payload.get("summary")
     if not isinstance(summary,str) or not summary.strip(): return JsonResponse({"error":"summary_required"},status=400)
     requested_model=str(payload.get("model") or "").strip()[:100]
-    model=requested_model if model_allowed({"id":requested_model}) else ""
+    router=AIRouter()
+    model=requested_model if chat_model(provider_for_model(requested_model), requested_model) and _configured_chat_provider(router, requested_model) else ""
     if not model:
-        router=AIRouter()
         model=_default_model(router,_selectable_models(router))
     data=audit.result if isinstance(audit.result,dict) else {}
     analysis=data.get("ai_analysis") if isinstance(data.get("ai_analysis"),dict) else {}
@@ -377,17 +426,45 @@ def conversation_from_audit(request):
     data["conversation_id"]=str(conv.id); audit.result=data; audit.save(update_fields=["result","updated_at"])
     return JsonResponse({"conversation_id":str(conv.id),"title":conv.title,"model":model,"messages":[{"id":str(msg.id),"role":"assistant","text":msg.content,"model":message_model,"provider":msg.provider,"files":[],"created_at":msg.created_at.isoformat(),"sources":[],"search_info":{},"thinking_mode":False}]})
 
-@require_GET
+def _conversation_record(conversation):
+    return {"id": str(conversation.id), "title": conversation.title, "model": conversation.selected_model,
+            "pinned": conversation.is_pinned, "provider": provider_for_model(conversation.selected_model),
+            "updated_at": conversation.updated_at.isoformat(), "created_at": conversation.created_at.isoformat()}
+
+
+@require_http_methods(["GET", "POST"])
 def conversations(request):
     if _auth_required(request):
         return JsonResponse({"error": "authentication_required"}, status=401)
+    if request.method == "POST":
+        try:
+            payload = json.loads(request.body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return JsonResponse({"error": "invalid_json"}, status=400)
+        if not isinstance(payload, dict):
+            return JsonResponse({"error": "invalid_json"}, status=400)
+        requested_id = payload.get("id")
+        if requested_id is not None:
+            try:
+                requested_id = uuid.UUID(str(requested_id))
+            except (ValueError, AttributeError, TypeError):
+                return JsonResponse({"error": "invalid_conversation_id"}, status=400)
+            existing = Conversation.objects.filter(id=requested_id).first()
+            if existing:
+                if existing.owner_id != (request.user.pk if request.user.is_authenticated else None):
+                    return JsonResponse({"error": "conversation_not_found"}, status=404)
+                return JsonResponse({**_conversation_record(existing), "messages": _conversation_messages(existing)}, status=200)
+        title = payload.get("title", "گفتگوی جدید")
+        model = payload.get("model", "")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 180:
+            return JsonResponse({"error": "title_required" if not isinstance(title, str) or not title.strip() else "title_too_long"}, status=400)
+        if not isinstance(model, str) or len(model) > 100 or (model and not model_allowed({"id": model})):
+            return JsonResponse({"error": "model_not_available"}, status=400)
+        conversation = Conversation.objects.create(id=requested_id or uuid.uuid4(), owner=request.user if request.user.is_authenticated else None,
+                                                   title=title.strip(), selected_model=model)
+        return JsonResponse({**_conversation_record(conversation), "messages": []}, status=201)
     items = Conversation.objects.filter(**_owner_filter(request)).order_by("-is_pinned", "-updated_at")[:100]
-    return JsonResponse({"items": [
-        {"id": str(c.id), "title": c.title, "model": c.selected_model, "pinned": c.is_pinned,
-         "provider": provider_for_model(c.selected_model),
-         "updated_at": c.updated_at.isoformat(), "created_at": c.created_at.isoformat()}
-        for c in items
-    ]})
+    return JsonResponse({"items": [_conversation_record(c) for c in items]})
 
 
 @require_http_methods(["GET", "PATCH", "DELETE"])
@@ -434,6 +511,13 @@ def conversation_detail(request, conversation_id):
         conversation.save(update_fields=updates)
         return JsonResponse({"id": str(conversation.id), "title": conversation.title, "pinned": conversation.is_pinned,
                              "model": conversation.selected_model, "updated_at": conversation.updated_at.isoformat()})
+    return JsonResponse({
+        **_conversation_record(conversation), "summary_available": bool(conversation.context_summary),
+        "messages": _conversation_messages(conversation),
+    })
+
+
+def _conversation_messages(conversation):
     messages = []
     for message in conversation.messages.prefetch_related("stored_attachments").all():
         names = list(message.attachments or [])
@@ -444,12 +528,7 @@ def conversation_detail(request, conversation_id):
             "files": names, "created_at": message.created_at.isoformat(), "sources": message.sources, "search_info": message.search_info,
             "thinking_mode": message.thinking_mode, "artifacts": message.artifacts, "file_items": _file_items(message),
         })
-    return JsonResponse({
-        "id": str(conversation.id), "title": conversation.title, "model": conversation.selected_model,
-        "provider": provider_for_model(conversation.selected_model),
-        "pinned": conversation.is_pinned, "updated_at": conversation.updated_at.isoformat(), "created_at": conversation.created_at.isoformat(),
-        "summary_available": bool(conversation.context_summary), "messages": messages,
-    })
+    return messages
 
 
 @require_GET
@@ -562,18 +641,21 @@ def ai_chat(request):
         if conversation_id and not conversation:
             return JsonResponse({"error": "conversation_not_found"}, status=404)
         router = AIRouter()
-        model = selected_model or (conversation.selected_model if conversation and model_allowed({"id": conversation.selected_model}) else "")
-        if not model:
+        image_id = _image_request(payload, conversation)
+        model = "" if image_id else selected_model or (conversation.selected_model if conversation and chat_model(provider_for_model(conversation.selected_model), conversation.selected_model) else "")
+        if not selected_model and model and not _configured_chat_provider(router, model) and not image_id:
+            model = ""
+        if not model and not image_id:
             model = _default_model(router, _selectable_models(router))
-        artifact_kind = artifact_intent(prompt)
+        artifact_kind = "image" if image_id else artifact_intent(prompt)
         if not model and not artifact_kind:
             return JsonResponse({"error": "no_configured_models"}, status=503)
-        if model and not model_allowed({"id": model}):
-            return JsonResponse({"error": "model_not_available", "detail": "Only a documented free tier or verified account entitlement can be selected."}, status=400)
-        provider = router.provider_for_model(model) if model else None
+        if model and not chat_model(provider_for_model(model), model):
+            return JsonResponse({"error": "model_not_available"}, status=400)
+        provider = _configured_chat_provider(router, model) if model else None
         if model and not provider:
             if not artifact_kind:
-                return JsonResponse({"error": "model_not_available", "detail": "The selected model is not available from a configured provider."}, status=400)
+                return JsonResponse({"error": "ai_not_configured", "detail": "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
             model = ""
         thinking_mode = bool(model and payload["thinking_mode"] and thinking_supported(provider_for_model(model), model))
 
@@ -581,14 +663,14 @@ def ai_chat(request):
         user_text = prompt or "Please analyze the attached file(s)."
         research = _research(user_text, payload["web_search"]) if model else None
         enriched_text = _attach_public_url_context(user_text) if model else user_text
-        context = conversation_context(conversation, model, _owner_name(request), payload["timezone"], RAW_HISTORY_LIMIT)
+        context = conversation_context(conversation, image_id or model, _owner_name(request), payload["timezone"], RAW_HISTORY_LIMIT)
         if not conversation:
             context["conversation_id"] = str(uuid.uuid4())
         full_prompt = build_prompt(context, enriched_text, attachment_notes, web_context(research))
         result = generate_text(full_prompt, system_instruction=_system_instruction_for(request, context, thinking_mode), attachments=all_attachments, model=model, thinking_mode=thinking_mode) if model else None
         if model and (not isinstance(result.text, str) or not result.text.strip()) and not artifact_kind:
             raise ProviderUnavailableError(EMPTY_AI_RESPONSE)
-        actual_model = (result.model or model) if result else ""
+        actual_model = (result.model or model) if result else image_id
         if conversation is None:
             conversation = Conversation.objects.create(
                 id=context["conversation_id"], owner=request.user if request.user.is_authenticated else None,
@@ -596,6 +678,8 @@ def ai_chat(request):
             )
         elif actual_model:
             conversation.selected_model = actual_model
+        if conversation.title in {"گفتگوی جدید", "New conversation"}:
+            conversation.title = user_text[:72] or "File analysis"
         user_message = ChatMessage.objects.create(
             conversation=conversation, role=ChatMessage.Role.USER,
             content=user_text, attachments=[Path(f.name).name for f in uploads],
@@ -606,13 +690,13 @@ def ai_chat(request):
         answer = result.text if result and isinstance(result.text, str) else ""
         assistant = ChatMessage.objects.create(
             conversation=conversation, role=ChatMessage.Role.ASSISTANT,
-            content=answer, provider=result.provider if result else "local", model=actual_model,
+            content=answer, provider=result.provider if result else provider_for_model(image_id) if image_id else "local", model=actual_model,
             usage={"input_tokens": result.input_tokens, "output_tokens": result.output_tokens, "total_tokens": result.total_tokens} if result else {},
             sources=sources, search_info=search_info, thinking_mode=thinking_mode,
         )
         artifacts = []
         if artifact_kind:
-            artifacts, notice = _artifact_for_message(assistant, artifact_kind, user_text, all_attachments, answer)
+            artifacts, notice = _artifact_for_message(assistant, artifact_kind, user_text, all_attachments, answer, image_id)
             if not artifacts or not answer.strip():
                 answer = notice
             elif notice not in answer:
@@ -622,7 +706,7 @@ def ai_chat(request):
         if not answer.strip():
             raise ProviderUnavailableError(EMPTY_AI_RESPONSE)
         conversation.save()
-        if actual_model:
+        if actual_model and not image_id:
             _maybe_update_summary(conversation, actual_model)
         return JsonResponse({
             "conversation_id": str(conversation.id), "text": answer,
@@ -631,11 +715,11 @@ def ai_chat(request):
             "artifacts": artifacts, "usage": assistant.usage,
         })
     except ValueError as exc:
-        if str(exc) == "invalid_conversation_id":
+        if str(exc) in {"invalid_conversation_id", "image_model_not_available"}:
             return JsonResponse({"error": str(exc)}, status=400)
         return JsonResponse({"error": "invalid_attachment", "detail": str(exc)}, status=400)
-    except ProviderNotConfigured:
-        return JsonResponse({"error": "ai_not_configured", "detail": "The selected AI provider is not configured."}, status=503)
+    except ProviderNotConfigured as exc:
+        return JsonResponse({"error": "ai_not_configured", "detail": str(exc) or "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
     except AIError as exc:
         return JsonResponse({"error": "ai_provider_error", "detail": str(exc)}, status=502)
 
@@ -668,18 +752,21 @@ def ai_chat_stream(request):
         if conversation_id and not conversation:
             return JsonResponse({"error": "conversation_not_found"}, status=404)
         router = AIRouter()
-        model = selected_model or (conversation.selected_model if conversation and model_allowed({"id": conversation.selected_model}) else "")
-        if not model:
+        image_id = _image_request(payload, conversation)
+        model = "" if image_id else selected_model or (conversation.selected_model if conversation and chat_model(provider_for_model(conversation.selected_model), conversation.selected_model) else "")
+        if not selected_model and model and not _configured_chat_provider(router, model) and not image_id:
+            model = ""
+        if not model and not image_id:
             model = _default_model(router, _selectable_models(router))
-        artifact_kind = artifact_intent(prompt)
+        artifact_kind = "image" if image_id else artifact_intent(prompt)
         if not model and not artifact_kind:
             return JsonResponse({"error": "no_configured_models"}, status=503)
-        if model and not model_allowed({"id": model}):
-            return JsonResponse({"error": "model_not_available", "detail": "Only a documented free tier or verified account entitlement can be selected."}, status=400)
-        provider = router.provider_for_model(model) if model else None
+        if model and not chat_model(provider_for_model(model), model):
+            return JsonResponse({"error": "model_not_available"}, status=400)
+        provider = _configured_chat_provider(router, model) if model else None
         if model and not provider:
             if not artifact_kind:
-                return JsonResponse({"error": "model_not_available", "detail": "The selected model is not available from a configured provider."}, status=400)
+                return JsonResponse({"error": "ai_not_configured", "detail": "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
             model = ""
         thinking_mode = bool(model and payload["thinking_mode"] and thinking_supported(provider_for_model(model), model))
         all_attachments, attachment_notes = _attachment_context(conversation, uploads, current_attachments)
@@ -687,12 +774,18 @@ def ai_chat_stream(request):
         if conversation is None:
             conversation = Conversation.objects.create(
                 owner=request.user if request.user.is_authenticated else None,
-                title=user_text[:72] or "File analysis", selected_model=model,
+                title=user_text[:72] or "File analysis", selected_model=image_id or model,
             )
-        elif model:
-            conversation.selected_model = model
-            conversation.save(update_fields=["selected_model", "updated_at"])
-        context = conversation_context(conversation, model, _owner_name(request), payload["timezone"], RAW_HISTORY_LIMIT)
+        else:
+            updates = ["updated_at"]
+            if image_id or model:
+                conversation.selected_model = image_id or model
+                updates.append("selected_model")
+            if conversation.title in {"گفتگوی جدید", "New conversation"}:
+                conversation.title = user_text[:72] or "File analysis"
+                updates.append("title")
+            conversation.save(update_fields=updates)
+        context = conversation_context(conversation, image_id or model, _owner_name(request), payload["timezone"], RAW_HISTORY_LIMIT)
         user_message = ChatMessage.objects.create(
             conversation=conversation, role=ChatMessage.Role.USER,
             content=user_text, attachments=[Path(f.name).name for f in uploads],
@@ -703,10 +796,10 @@ def ai_chat_stream(request):
 
         def event_stream():
             parts = []
-            actual_model = model
+            actual_model = image_id or model
             try:
                 searching = bool(model and search_requested(search_mode, user_text))
-                yield "data: " + json.dumps({"type": "start", "conversation_id": str(conversation.id), "model": model, "thinking_mode": thinking_mode, "searching": searching}, ensure_ascii=False) + "\n\n"
+                yield "data: " + json.dumps({"type": "start", "conversation_id": str(conversation.id), "model": image_id or model, "thinking_mode": thinking_mode, "searching": searching}, ensure_ascii=False) + "\n\n"
                 research = _research(user_text, search_mode) if model else None
                 sources = (research or {}).get("sources", [])
                 search_info = {key: value for key, value in (research or {}).items() if key != "sources"}
@@ -732,12 +825,12 @@ def ai_chat_stream(request):
                     raise ProviderUnavailableError(EMPTY_AI_RESPONSE)
                 assistant = ChatMessage.objects.create(
                     conversation=conversation, role=ChatMessage.Role.ASSISTANT,
-                    content=answer, provider=getattr(provider, "name", "") if model else "local", model=actual_model,
+                    content=answer, provider=getattr(provider, "name", "") if model else provider_for_model(image_id) if image_id else "local", model=actual_model,
                     sources=sources, search_info=search_info, thinking_mode=thinking_mode,
                 )
                 artifacts = []
                 if artifact_kind:
-                    artifacts, notice = _artifact_for_message(assistant, artifact_kind, user_text, all_attachments, answer)
+                    artifacts, notice = _artifact_for_message(assistant, artifact_kind, user_text, all_attachments, answer, image_id)
                     if not artifacts or not answer.strip():
                         if answer.strip():
                             answer = notice
@@ -757,7 +850,7 @@ def ai_chat_stream(request):
                 if actual_model:
                     conversation.selected_model = actual_model
                 conversation.save(update_fields=["selected_model", "updated_at"])
-                if actual_model:
+                if actual_model and not image_id:
                     _maybe_update_summary(conversation, actual_model)
                 yield "data: " + json.dumps({"type": "done", "conversation_id": str(conversation.id), "model": actual_model,
                                              "message_id": str(assistant.id), "created_at": assistant.created_at.isoformat(),
@@ -773,11 +866,11 @@ def ai_chat_stream(request):
         response["X-Accel-Buffering"] = "no"
         return response
     except ValueError as exc:
-        if str(exc) == "invalid_conversation_id":
+        if str(exc) in {"invalid_conversation_id", "image_model_not_available"}:
             return JsonResponse({"error": str(exc)}, status=400)
         return JsonResponse({"error": "invalid_attachment", "detail": str(exc)}, status=400)
-    except ProviderNotConfigured:
-        return JsonResponse({"error": "ai_not_configured", "detail": "The selected AI provider is not configured."}, status=503)
+    except ProviderNotConfigured as exc:
+        return JsonResponse({"error": "ai_not_configured", "detail": str(exc) or "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
     except AIError as exc:
         return JsonResponse({"error": "ai_provider_error", "detail": str(exc)}, status=502)
 

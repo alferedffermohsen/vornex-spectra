@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import logging
@@ -6,7 +7,7 @@ from django.core.cache import cache
 from google import genai
 from google.genai import types
 from ..base import AIProvider
-from ..catalogue import chat_model, group_for, model_metadata, preferred_rank, thinking_supported
+from ..catalogue import chat_model, group_for, image_model, model_metadata, preferred_rank, thinking_supported
 from ..exceptions import ProviderAuthenticationError, ProviderRateLimitError, ProviderUnavailableError, ProviderRequestError
 from ..types import AIRequest, AIResponse
 
@@ -46,7 +47,7 @@ class GeminiProvider(AIProvider):
                     continue
                 if not any("generatecontent" in str(action).lower() for action in actions):
                     continue
-                if chat_model(self.name, model_id) and not cache.get("spectra:disabled-model:" + model_id):
+                if (chat_model(self.name, model_id) or image_model(self.name, model_id)) and not cache.get("spectra:disabled-model:" + model_id):
                     candidates.append(model_id)
 
             candidates = sorted(set(candidates), key=lambda model_id: preferred_rank(self.name, model_id))
@@ -201,6 +202,34 @@ class GeminiProvider(AIProvider):
         if last_error:
             raise last_error
         raise ProviderUnavailableError("Gemini could not complete the request with an available model.")
+
+    def generate_image(self, prompt, model):
+        from ..exceptions import ProviderNotConfigured
+        if not self._client:
+            raise ProviderNotConfigured("کلید Gemini تنظیم نشده است.")
+        if not image_model(self.name, model):
+            raise ProviderRequestError("این مدل تصویری Gemini پشتیبانی نمی‌شود.")
+        try:
+            result = self._client.models.generate_content(
+                model=model, contents=prompt, config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
+            )
+        except Exception as exc:
+            self._translate_error(exc)
+        parts = getattr(result, "parts", None)
+        if parts is None:
+            candidates = getattr(result, "candidates", None) or []
+            parts = getattr(getattr(candidates[0], "content", None), "parts", None) if candidates else []
+        for part in parts or []:
+            inline = getattr(part, "inline_data", None)
+            data = getattr(inline, "data", None)
+            if isinstance(data, str):
+                try:
+                    data = base64.b64decode(data, validate=True)
+                except (ValueError, TypeError):
+                    continue
+            if isinstance(data, bytes) and data:
+                return data
+        raise ProviderUnavailableError("Gemini تصویر قابل دریافت برنگرداند.")
 
     def generate(self, request: AIRequest) -> AIResponse:
         if not self._client:
