@@ -80,10 +80,21 @@ class StreamingChatTests(TestCase):
         self.assertTrue(detail.json()["messages"][1]["thinking_mode"])
 
     @patch("core.ai.views.AIRouter", return_value=_StreamingRouter())
-    def test_paid_model_is_rejected_even_when_explicitly_requested(self, _router):
+    def test_explicit_gpt_model_reports_missing_provider_instead_of_being_disabled(self, _router):
         response = self.client.post("/api/ai/chat/stream/", {"prompt": "hello", "model": "gpt-6-luna"})
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"], "model_not_available")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"], "ai_not_configured")
+
+    @patch("core.ai.views.AIRouter")
+    def test_explicit_gpt_model_streams_when_provider_is_configured(self, router):
+        class OpenAI(_StreamingProvider):
+            name = "openai"
+        router.return_value.provider_for_model.return_value = OpenAI()
+        response = self.client.post("/api/ai/chat/stream/", {"prompt": "hello", "model": "gpt-6-luna"})
+        self.assertEqual(response.status_code, 200)
+        body = b"".join(response.streaming_content).decode()
+        self.assertIn('"type": "done"', body)
+        self.assertEqual(ChatMessage.objects.get(role=ChatMessage.Role.ASSISTANT).model, "gpt-6-luna")
 
     @patch("core.ai.views.AIRouter")
     def test_empty_stream_returns_error_without_persisting_an_empty_assistant(self, router):

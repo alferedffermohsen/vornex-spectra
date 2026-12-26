@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 
 from ..base import AIProvider
-from ..catalogue import chat_model, group_for, model_allowed, model_metadata, preferred_rank, thinking_supported
+from ..catalogue import chat_model, group_for, image_model, model_allowed, model_metadata, preferred_rank, thinking_supported
 from ..exceptions import ProviderAuthenticationError, ProviderNotConfigured, ProviderRateLimitError, ProviderUnavailableError, ProviderRequestError
 from ..files import attachment_content
 from ..types import AIRequest, AIResponse
@@ -56,7 +56,7 @@ class OpenAIProvider(AIProvider):
         try:
             with self._request("/models", timeout=min(self.timeout, 8)) as response:
                 raw = json.load(response).get("data", [])
-            ids = [item.get("id", "") for item in raw if isinstance(item, dict) and chat_model(self.name, item.get("id"))]
+            ids = [item.get("id", "") for item in raw if isinstance(item, dict) and (chat_model(self.name, item.get("id")) or image_model(self.name, item.get("id")))]
             ids.sort(key=lambda model: preferred_rank(self.name, model))
             return [dict(model_metadata(self.name, model, group=group_for(self.name, model)),
                          availability="catalogue_listed") for model in dict.fromkeys(ids)]
@@ -84,7 +84,7 @@ class OpenAIProvider(AIProvider):
         messages.append({"role": "user", "content": self._content(request)})
         model = request.model or self.model
         if not model:
-            models = self.list_models()
+            models = [item for item in self.list_models() if item.get("capability") == "chat"]
             if not models:
                 raise ProviderRequestError("No supported OpenAI chat models are available for this API key.")
             model = models[0]["id"]
@@ -93,12 +93,30 @@ class OpenAIProvider(AIProvider):
             payload["reasoning_effort"] = "high" if request.thinking_mode else "none"
         return payload
 
+    def generate_image(self, prompt, model):
+        if not self.is_configured():
+            raise ProviderNotConfigured("کلید OpenAI تنظیم نشده است.")
+        if not image_model(self.name, model):
+            raise ProviderRequestError("این مدل تصویری OpenAI پشتیبانی نمی‌شود.")
+        payload = {"model": model, "prompt": prompt, "n": 1, "size": "1024x1024"}
+        if model.startswith("dall-e-"):
+            payload["response_format"] = "b64_json"
+        with self._request("/images/generations", payload) as response:
+            data = json.load(response)
+        items = data.get("data") or []
+        if not items or not isinstance(items[0], dict) or not items[0].get("b64_json"):
+            raise ProviderUnavailableError("OpenAI تصویر قابل دریافت برنگرداند.")
+        try:
+            return base64.b64decode(items[0]["b64_json"], validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ProviderUnavailableError("تصویر برگشتی OpenAI معتبر نبود.") from exc
+
     def generate(self, request):
         if not self.is_configured():
             raise ProviderNotConfigured("OPENAI_API_KEY is not configured.")
         payload = self._payload(request)
-        if not model_allowed({"id": payload["model"], "provider": self.name}):
-            raise ProviderNotConfigured("This model has no verified free access for this account.")
+        if not chat_model(self.name, payload["model"]) or not model_allowed({"id": payload["model"], "provider": self.name}):
+            raise ProviderRequestError("This model is not a supported OpenAI chat model.")
         with self._request("/chat/completions", payload) as response:
             data = json.load(response)
         choice = (data.get("choices") or [{}])[0]
@@ -112,8 +130,8 @@ class OpenAIProvider(AIProvider):
         if not self.is_configured():
             raise ProviderNotConfigured("OPENAI_API_KEY is not configured.")
         payload = self._payload(request, stream=True)
-        if not model_allowed({"id": payload["model"], "provider": self.name}):
-            raise ProviderNotConfigured("This model has no verified free access for this account.")
+        if not chat_model(self.name, payload["model"]) or not model_allowed({"id": payload["model"], "provider": self.name}):
+            raise ProviderRequestError("This model is not a supported OpenAI chat model.")
         self.last_stream_model = payload["model"]
         with self._request("/chat/completions", payload, stream=True) as response:
             for raw_line in response:

@@ -124,7 +124,7 @@ class ConversationContextTests(TestCase):
 
     @patch("core.ai.views.AIRouter", return_value=_Router())
     @patch("core.ai.views.generate_text")
-    def test_historical_paid_model_falls_back_to_free_without_losing_context(self, generate, _router):
+    def test_historical_unconfigured_model_falls_back_without_losing_context(self, generate, _router):
         generate.return_value = AIResponse(text="Continued", provider="gemini", model="gemini-3.8-flash")
         self.client.force_login(self.owner)
         response = self.client.post("/api/ai/chat/", data=json.dumps({"prompt": "Continue Beta", "conversation_id": str(self.other.id), "web_search": False}), content_type="application/json")
@@ -135,7 +135,7 @@ class ConversationContextTests(TestCase):
         self.assertEqual(self.other.selected_model, "gemini-3.8-flash")
 
     @patch("core.ai.views.AIRouter", return_value=_Router())
-    def test_reopening_historical_paid_audit_selects_free_but_preserves_report_model(self, _router):
+    def test_reopening_audit_with_unconfigured_model_preserves_report_model(self, _router):
         audit = WebsiteAudit.objects.create(owner=self.owner, submitted_url="https://example.com/", status=WebsiteAudit.Status.COMPLETED, result={"ai_analysis": {"model": "gpt-6-luna"}})
         self.client.force_login(self.owner)
         response = self.client.post("/api/ai/conversations/from-audit/", data=json.dumps({"audit_id": str(audit.id), "summary": "Historical report", "model": "gpt-6-luna"}), content_type="application/json")

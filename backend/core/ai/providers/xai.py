@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 
 from ..base import AIProvider
-from ..catalogue import chat_model, group_for, model_allowed, model_metadata, preferred_rank, thinking_supported
+from ..catalogue import chat_model, group_for, image_model, model_allowed, model_metadata, preferred_rank, thinking_supported
 from ..exceptions import ProviderAuthenticationError, ProviderNotConfigured, ProviderRateLimitError, ProviderRequestError, ProviderUnavailableError
 from ..files import attachment_content
 from ..types import AIResponse
@@ -57,7 +57,7 @@ class XAIProvider(AIProvider):
         try:
             with self._request("/models", timeout=min(self.timeout, 8)) as response:
                 raw = json.load(response).get("data", [])
-            ids = [item.get("id", "") for item in raw if isinstance(item, dict) and chat_model(self.name, item.get("id"))]
+            ids = [item.get("id", "") for item in raw if isinstance(item, dict) and (chat_model(self.name, item.get("id")) or image_model(self.name, item.get("id")))]
             ids.sort(key=lambda model: preferred_rank(self.name, model))
             return [dict(model_metadata(self.name, model, group=group_for(self.name, model)), availability="catalogue_listed")
                     for model in dict.fromkeys(ids)]
@@ -107,9 +107,8 @@ class XAIProvider(AIProvider):
     def generate_image(self, prompt, model):
         if not self.is_configured():
             raise ProviderNotConfigured("XAI_API_KEY تنظیم نشده است.")
-        from ..catalogue import XAI_IMAGE_MODELS, account_entitlement
-        if model not in XAI_IMAGE_MODELS or not account_entitlement(self.name, model):
-            raise ProviderRequestError("تولید تصویر Grok بدون تأیید دسترسی رایگان حساب مجاز نیست.")
+        if not image_model(self.name, model):
+            raise ProviderRequestError("این مدل تصویری Grok پشتیبانی نمی‌شود.")
         with self._request("/images/generations", {"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"}) as response:
             data = json.load(response)
         items = data.get("data") or []
@@ -124,8 +123,8 @@ class XAIProvider(AIProvider):
         if not self.is_configured():
             raise ProviderNotConfigured("XAI_API_KEY تنظیم نشده است.")
         payload = self._payload(request)
-        if not model_allowed({"id": payload["model"], "provider": self.name}):
-            raise ProviderNotConfigured("این مدل Grok بدون تأیید دسترسی رایگان حساب قابل استفاده نیست.")
+        if not chat_model(self.name, payload["model"]) or not model_allowed({"id": payload["model"], "provider": self.name}):
+            raise ProviderRequestError("این مدل Grok برای گفتگو پشتیبانی نمی‌شود.")
         with self._request("/responses", payload) as response:
             data = json.load(response)
         usage = data.get("usage") or {}
@@ -138,8 +137,8 @@ class XAIProvider(AIProvider):
         if not self.is_configured():
             raise ProviderNotConfigured("XAI_API_KEY تنظیم نشده است.")
         payload = self._payload(request, stream=True)
-        if not model_allowed({"id": payload["model"], "provider": self.name}):
-            raise ProviderNotConfigured("این مدل Grok بدون تأیید دسترسی رایگان حساب قابل استفاده نیست.")
+        if not chat_model(self.name, payload["model"]) or not model_allowed({"id": payload["model"], "provider": self.name}):
+            raise ProviderRequestError("این مدل Grok برای گفتگو پشتیبانی نمی‌شود.")
         self.last_stream_model = payload["model"]
         with self._request("/responses", payload, stream=True) as response:
             event_type = ""

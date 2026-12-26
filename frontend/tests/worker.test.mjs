@@ -95,6 +95,8 @@ test('falls back to index.html for SPA navigation only', async t => {
     ? new Response('index') : new Response('missing', { status: 404 })) } };
   const navigation = await worker.fetch(new Request(`${origin}/workspace`, { headers: { 'Sec-Fetch-Mode': 'navigate' } }), env);
   assert.equal(await navigation.text(), 'index');
+  const chat = await worker.fetch(new Request(`${origin}/chat/a9f3e6c1-1234-4abc-8def-001122334455`, { headers: { 'Sec-Fetch-Mode': 'navigate' } }), env);
+  assert.equal(await chat.text(), 'index');
   const asset = await worker.fetch(new Request(`${origin}/missing.js`, { headers: { Accept: 'text/html' } }), env);
   assert.equal(asset.status, 404);
 });

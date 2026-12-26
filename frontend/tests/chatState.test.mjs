@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { artifactIntent, fallbackModels, formatMessageTime, mergeModels, modelName, modelSelectable, modelVerificationLabel, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
+import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, mergeModels, modelName, modelSelectable, modelVerificationLabel, nextChatModel, nextImageModel, parseSseFrame, providerForModel, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
 
 const model = (id, provider, available = true) => ({ id, name: id.toUpperCase(), provider, available, group: 'general' });
 
@@ -10,23 +10,22 @@ test('pinning sorts first without changing the original conversation list', () =
   assert.deepEqual(items.map(item => item.id), ['a', 'b']);
 });
 
-test('curated unavailable models never override a live entry', () => {
+test('curated models never override a live entry and all listed models are selectable', () => {
   const live = [model('gemini-4-hydrogen', 'gemini')];
-  const curated = [model('gemini-4-hydrogen', 'gemini', false), model('gemini-3.8-flash', 'gemini', false)];
+  const curated = [{ ...model('gemini-4-hydrogen', 'gemini', false), catalogue_source: 'curated_candidate' }, model('gemini-3.8-flash', 'gemini', false)];
   const merged = mergeModels(live, curated);
   assert.equal(merged.length, 2);
-  assert.equal(merged[0].available, true);
-  assert.equal(merged[1].available, false);
+  assert.ok(merged.every(item => item.available && modelSelectable(item)));
 });
 
-test('paid models stay visible but are disabled and never selected as a fallback', () => {
+test('GPT and Grok remain selectable without entitlement or pricing labels', () => {
   const paid = { ...model('gpt-6-luna', 'openai'), pricing: 'paid_api' };
-  const free = { ...model('gemini-4-hydrogen', 'gemini'), pricing: 'free_tier', pricing_verified: true };
-  const merged = mergeModels([paid, free], []);
-  assert.deepEqual(merged.map(item => item.id), [free.id, paid.id]);
-  assert.equal(merged[1].available, false);
-  assert.equal(modelSelectable(merged[1]), false);
-  assert.equal(nextChatModel(paid.id, paid.id, merged), free.id);
+  const grok = { ...model('grok-4.7', 'xai'), pricing: 'paid_api' };
+  const merged = mergeModels([paid, grok], []);
+  assert.deepEqual(merged.map(item => item.id), [paid.id, grok.id]);
+  assert.ok(merged.every(modelSelectable));
+  assert.equal(nextChatModel(paid.id, paid.id, merged), paid.id);
+  assert.equal(modelVerificationLabel(paid), '');
 });
 
 test('source evidence labels distinguish page text from a search snippet', () => {
@@ -43,11 +42,12 @@ test('model labels and provider detection are stable', () => {
 
 test('new chats retain an available selection or recover to the available default', () => {
   const live = [model('gemini-3.8-flash', 'gemini'), model('gemini-4-hydrogen', 'gemini')];
-  const unavailable = model('gemini-3.5-flash-lite', 'gemini', false);
-  assert.equal(nextChatModel('gemini-4-hydrogen', 'gemini-3.8-flash', [...live, unavailable]), 'gemini-4-hydrogen');
-  assert.equal(nextChatModel('gemini-3.5-flash-lite', 'gemini-3.8-flash', [...live, unavailable]), 'gemini-3.8-flash');
+  const listed = model('gemini-3.5-flash-lite', 'gemini', false);
+  assert.equal(nextChatModel('gemini-4-hydrogen', 'gemini-3.8-flash', [...live, listed]), 'gemini-4-hydrogen');
+  assert.equal(nextChatModel('gemini-3.5-flash-lite', 'gemini-3.8-flash', [...live, listed]), listed.id);
+  assert.equal(nextChatModel('missing', 'gemini-3.8-flash', live), 'gemini-3.8-flash');
   assert.equal(nextChatModel('', 'missing', live), 'gemini-3.8-flash');
-  assert.equal(nextChatModel('', '', [unavailable]), '');
+  assert.equal(nextChatModel('', '', [listed]), listed.id);
 });
 
 test('source links are restricted to safe HTTP URLs', () => {
@@ -68,36 +68,56 @@ test('message timestamps are formatted without throwing on invalid values', () =
   assert.notEqual(formatMessageTime('2026-12-23T18:30:00Z'), '');
 });
 
-test('Grok is identified and paid curated entries remain informational only', () => {
+test('Grok is identified and curated entries remain selectable', () => {
   assert.equal(providerForModel('grok-4.7'), 'xai');
   const curated = { ...model('grok-4.7', 'xai', false), pricing: 'paid_api', catalogue_source: 'curated_candidate' };
-  assert.deepEqual(mergeModels([], [curated]), [curated]);
-  assert.equal(nextChatModel(curated.id, curated.id, [curated]), '');
-  assert.deepEqual(mergeModels([{ ...curated, available: true }], []), [{ ...curated, available: false, availability: 'catalogue_listed_paid', verification_status: 'catalogue_listed' }]);
+  assert.equal(mergeModels([], [curated])[0].available, true);
+  assert.equal(nextChatModel(curated.id, curated.id, [curated]), curated.id);
 });
 
 test('fallback catalogue keeps all three providers visible even without a live response', () => {
   assert.deepEqual(new Set(fallbackModels.map(item => item.provider)), new Set(['gemini', 'openai', 'xai']));
   assert.ok(fallbackModels.filter(item => item.provider === 'openai').length >= 3);
   assert.ok(fallbackModels.filter(item => item.provider === 'xai').length >= 3);
-  assert.ok(fallbackModels.every(item => item.available === false));
-  assert.equal(nextChatModel('', '', fallbackModels), '');
+  assert.ok(fallbackModels.every(item => item.available === true));
+  assert.equal(nextChatModel('', '', fallbackModels), fallbackModels[0].id);
 });
 
-test('live paid and unknown provider models remain visible without becoming selectable', () => {
+test('live and unknown provider models remain visible and selectable', () => {
   const dynamic = { ...model('gpt-6-astra', 'openai'), pricing: 'paid_api', catalogue_source: 'live_api' };
   const xai = { ...model('grok-3', 'xai'), pricing: 'paid_api', catalogue_source: 'live_api' };
   const merged = mergeModels([dynamic, xai], []);
   assert.equal(merged.length, 2);
-  assert.ok(merged.every(item => item.available === false));
-  assert.equal(modelVerificationLabel(merged[0]), 'در فهرست API؛ قابل انتخاب نیست');
-  assert.equal(modelVerificationLabel(fallbackModels.find(item => item.id === 'gpt-6-luna')), 'مدل شناخته‌شده؛ دسترسی تأیید نشده');
+  assert.ok(merged.every(item => item.available && modelSelectable(item)));
+  assert.equal(modelVerificationLabel(merged[0]), '');
+  assert.equal(modelVerificationLabel(fallbackModels.find(item => item.id === 'gpt-6-luna')), '');
 });
 
-test('account-verified models are selectable without relabeling the public API as free', () => {
+test('account metadata does not affect model selection', () => {
   const luna = { ...model('gpt-6-luna', 'openai'), pricing: 'account_entitlement', account_entitlement: true };
   assert.equal(nextChatModel('', luna.id, [luna]), luna.id);
-  assert.deepEqual(mergeModels([luna], []), [luna]);
+  assert.equal(mergeModels([luna], [])[0].id, luna.id);
+});
+
+test('image models are separate from chat and retain provider identity', () => {
+  assert.ok(fallbackImageModels.some(item => item.provider === 'xai'));
+  assert.ok(fallbackImageModels.some(item => item.provider === 'openai'));
+  assert.ok(fallbackImageModels.some(item => item.provider === 'gemini'));
+  assert.ok(fallbackImageModels.every(isImageModel));
+  assert.equal(sectionForModel('gpt-image-2.6-sunburst'), 'image');
+  assert.equal(providerForModel('gpt-image-2.6-sunburst'), 'openai');
+  assert.equal(nextChatModel('', '', [...fallbackImageModels, ...fallbackModels]), fallbackModels[0].id);
+  assert.equal(nextImageModel('', '', [...fallbackModels, ...fallbackImageModels]), fallbackImageModels[0].id);
+});
+
+test('chat URLs require a UUID and preserve direct links', () => {
+  const id = 'a9f3e6c1-1234-4abc-8def-001122334455';
+  assert.equal(chatPath(id), '/chat/' + id);
+  assert.equal(chatIdFromPath('/chat/' + id + '/?tab=2'), id);
+  assert.equal(chatIdFromPath('/chat/not-a-uuid'), null);
+  assert.equal(chatIdFromPath('/'), null);
+  assert.equal(isChatRoute('/chat/not-a-uuid'), true);
+  assert.equal(isChatRoute('/workspace'), false);
 });
 
 test('artifact intent is explicit and allows local generation without a chat model', () => {

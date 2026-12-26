@@ -89,24 +89,24 @@ class FileReadingTests(SimpleTestCase):
 class ProviderCapabilityTests(SimpleTestCase):
     @patch.dict("os.environ", {"XAI_API_KEY": "test", "AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": ""})
     @patch("core.ai.providers.xai.XAIProvider._request")
-    def test_xai_catalogue_lists_chat_models_and_never_assumes_free(self, request):
+    def test_xai_catalogue_lists_chat_and_image_models_without_assuming_free(self, request):
         request.return_value.__enter__.return_value = io.BytesIO(json.dumps({"data": [
             {"id": "grok-4.3"}, {"id": "grok-4.7"}, {"id": "grok-4.6"}, {"id": "grok-4.5"}, {"id": "grok-3"}, {"id": "grok-imagine-image"},
         ]}).encode())
         models = XAIProvider().list_models()
-        self.assertEqual([item["id"] for item in models], ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3", "grok-3"])
+        self.assertEqual([item["id"] for item in models if item["capability"] == "chat"], ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3", "grok-3"])
         self.assertTrue(all(item["pricing"] == "paid_api" for item in models))
         self.assertTrue(models[0]["thinking_supported"])
-        self.assertFalse(models[-1]["thinking_supported"])
-        self.assertTrue(all(not model_allowed(item) for item in models))
-        self.assertTrue(all(not item["available"] for item in candidate_models("xai", True)))
+        self.assertTrue(any(item["id"] == "grok-imagine-image" and item["capability"] == "image" for item in models))
+        self.assertTrue(all(model_allowed(item) for item in models))
+        self.assertTrue(all(item["available"] for item in candidate_models("xai", True)))
 
     @patch.dict("os.environ", {"AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": ""})
     def test_known_models_are_visible_for_every_provider_without_entitlement(self):
         for provider in ("gemini", "openai", "xai"):
             candidates = candidate_models(provider, False)
             self.assertTrue(candidates)
-            self.assertTrue(all(item["provider"] == provider and item["available"] is False for item in candidates))
+            self.assertTrue(all(item["provider"] == provider and item["available"] is True for item in candidates))
         self.assertIn("gpt-6.1-terra", [item["id"] for item in candidate_models("openai")])
         self.assertIn("grok-4.5", [item["id"] for item in candidate_models("xai")])
         self.assertIn("gemini-4-carbon", [item["id"] for item in candidate_models("gemini")])
@@ -117,11 +117,12 @@ class ProviderCapabilityTests(SimpleTestCase):
         self.assertTrue(model_allowed({"id": "gpt-6-luna"}))
         self.assertEqual(model_metadata("openai", "gpt-6-luna")["pricing"], "account_entitlement")
         self.assertTrue(thinking_supported("xai", "grok-4.7"))
-        self.assertFalse(model_allowed({"id": "grok-4.6"}))
+        self.assertTrue(model_allowed({"id": "grok-4.6"}))
 
     @patch.dict("os.environ", {"AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": "openai:gpt-6-luna", "AI_FREE_ENTITLEMENT_EXPIRES_AT": "2000-01-01"})
-    def test_expired_entitlement_fails_closed(self):
-        self.assertFalse(model_allowed({"id": "gpt-6-luna"}))
+    def test_expired_entitlement_only_changes_optional_metadata(self):
+        self.assertFalse(account_entitlement("openai", "gpt-6-luna"))
+        self.assertTrue(model_allowed({"id": "gpt-6-luna"}))
 
     @patch.dict("os.environ", {"XAI_API_KEY": "test", "AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": "xai:grok-4.7", "AI_FREE_ENTITLEMENT_EXPIRES_AT": ""})
     @patch("core.ai.providers.xai.XAIProvider._request")
@@ -144,21 +145,20 @@ class ProviderCapabilityTests(SimpleTestCase):
     @patch.dict("os.environ", {"XAI_API_KEY": "test", "OPENAI_API_KEY": "test", "AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": ""})
     @patch("core.ai.providers.xai.XAIProvider._request")
     @patch("core.ai.providers.openai.OpenAIProvider._request")
-    def test_paid_chat_providers_never_call_inference_without_entitlement(self, openai_request, xai_request):
-        from .exceptions import ProviderNotConfigured
-        for provider, model in ((XAIProvider(), "grok-4.7"), (OpenAIProvider(), "gpt-6-luna")):
-            with self.assertRaises(ProviderNotConfigured):
-                provider.generate(AIRequest("question", model=model))
-            with self.assertRaises(ProviderNotConfigured):
-                list(provider.generate_stream(AIRequest("question", model=model)))
-        openai_request.assert_not_called()
-        xai_request.assert_not_called()
+    def test_configured_chat_providers_can_call_inference_without_entitlement(self, openai_request, xai_request):
+        openai_request.return_value.__enter__.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"OpenAI"}}]}')
+        xai_request.return_value.__enter__.return_value = io.BytesIO(b'{"output":[{"type":"message","content":[{"type":"output_text","text":"Grok"}]}]}')
+        self.assertEqual(OpenAIProvider().generate(AIRequest("question", model="gpt-6-luna")).text, "OpenAI")
+        self.assertEqual(XAIProvider().generate(AIRequest("question", model="grok-4.7")).text, "Grok")
+        openai_request.assert_called_once()
+        xai_request.assert_called_once()
 
     @patch.dict("os.environ", {"XAI_API_KEY": "test", "AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": ""})
-    def test_paid_image_model_is_never_called_without_entitlement(self):
-        from .exceptions import ProviderRequestError
-        with self.assertRaises(ProviderRequestError):
-            XAIProvider().generate_image("test", "grok-imagine-image-2.0")
+    @patch("core.ai.providers.xai.XAIProvider._request")
+    def test_image_model_can_be_called_without_entitlement(self, request):
+        raw = b"image"
+        request.return_value.__enter__.return_value = io.BytesIO(json.dumps({"data": [{"b64_json": base64.b64encode(raw).decode()}]}).encode())
+        self.assertEqual(XAIProvider().generate_image("test", "grok-imagine-image-2.0"), raw)
 
 
 @override_settings(DEBUG=True)
@@ -199,7 +199,8 @@ class ArtifactChatTests(TestCase):
         self.assertTrue(data["capabilities"]["pdf_generation"]["local"])
         self.assertIn("PDF", data["capabilities"]["files"]["formats"])
         self.assertFalse(data["capabilities"]["external_actions"]["available"])
-        self.assertEqual(data["pricing_policy"], "documented_free_tier_or_verified_account_entitlement")
+        self.assertEqual(data["pricing_policy"], "provider_account")
+        self.assertTrue(data["capabilities"]["image_generation"]["models"])
 
     @patch("core.ai.views.AIRouter")
     def test_stream_emits_artifact_and_persists_it(self, router):

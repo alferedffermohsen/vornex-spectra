@@ -7,7 +7,7 @@ from django.views.decorators.http import require_POST
 
 from core.ai.service import generate_text
 from core.ai.router import AIRouter
-from core.ai.catalogue import model_allowed
+from core.ai.catalogue import chat_model, provider_for_model
 from core.ai.types import Attachment
 from core.ai.exceptions import AIError, ProviderNotConfigured, ProviderRateLimitError
 from core.models import WebsiteAudit
@@ -89,8 +89,10 @@ def analyze_website_audit(request, audit_id):
     if not isinstance(payload, dict):
         return _error("invalid_json", 400)
     selected_model = str(payload.get("model") or "").strip()[:100]
-    if selected_model and (not model_allowed({"id": selected_model}) or AIRouter().provider_name_for_model(selected_model) is None):
+    if selected_model and not chat_model(provider_for_model(selected_model), selected_model):
         return _error("model_not_available", 400)
+    if selected_model and AIRouter().provider_name_for_model(selected_model) is None:
+        return _error("ai_provider_not_configured", 503)
 
     result = audit.result
     findings = result.get("findings") or []

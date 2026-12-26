@@ -6,12 +6,9 @@ export type Message = { id: string; role: 'user' | 'assistant'; text: string; fi
 export type Model = { id: string; name: string; provider: string; group: 'recommended' | 'reasoning' | 'fast' | 'general'; capability?: string; available?: boolean; verification_status?: string; pricing?: string; pricing_url?: string; pricing_verified?: boolean; availability?: string; catalogue_source?: string; thinking_supported?: boolean; account_entitlement?: boolean }
 export type Conversation = { id: string; title: string; model: string; provider?: string; pinned?: boolean; updated_at?: string; created_at?: string }
 
-const paidModelIds = new Set(['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-3.1-pro-preview', 'gemini-3.1-pro-preview-customtools', 'grok-4.7', 'grok-4.6', 'grok-4.5', 'grok-4.3'])
-const paidModel = (item: Model) => item.pricing === 'paid_api' || item.pricing === 'paid' || (paidModelIds.has(item.id) && item.pricing !== 'account_entitlement') || ((item.provider === 'openai' || item.provider === 'xai') && item.pricing !== 'account_entitlement' && item.pricing !== 'free_tier')
-
 const fallback = (id: string, name: string, provider: string, group: Model['group'], pricing = 'paid_api', thinking = false): Model => ({
-  id, name, provider, group, capability: 'chat', available: false, pricing, pricing_verified: true,
-  catalogue_source: 'curated_candidate', verification_status: 'unverified', availability: pricing === 'paid_api' ? 'paid_api' : 'not_configured',
+  id, name, provider, group, capability: 'chat', available: true, pricing, pricing_verified: true,
+  catalogue_source: 'curated_candidate', verification_status: 'curated', availability: 'curated_candidate',
   account_entitlement: false, thinking_supported: thinking,
 })
 
@@ -30,53 +27,98 @@ export const fallbackModels: Model[] = [
   fallback('gpt-6-luna', 'GPT-6 Luna', 'openai', 'recommended', 'paid_api', true),
   fallback('gpt-6.1-terra', 'GPT-6.1 Terra', 'openai', 'general'),
   fallback('gpt-6.2-sol', 'GPT-6.2 Sol', 'openai', 'general'),
+  fallback('gpt-6.3-astra', 'GPT-6.3 Astra', 'openai', 'general'),
   fallback('grok-4.7', 'Grok 4.7', 'xai', 'recommended', 'paid_api', true),
   fallback('grok-4.6', 'Grok 4.6', 'xai', 'reasoning', 'paid_api', true),
   fallback('grok-4.5', 'Grok 4.5', 'xai', 'general'),
   fallback('grok-4.3', 'Grok 4.3', 'xai', 'fast', 'paid_api', true),
 ]
 
+const image = (id: string, name: string, provider: string): Model => ({ id, name, provider, group: 'general', capability: 'image', available: true, catalogue_source: 'curated_candidate' })
+
+export const fallbackImageModels: Model[] = [
+  image('grok-imagine-image-2.0', 'Grok Imagine 2.0', 'xai'),
+  image('grok-imagine-image', 'Grok Imagine', 'xai'),
+  image('gpt-image-2.6-sunburst', 'GPT Image 2.6 Sunburst', 'openai'),
+  image('gpt-image-2.6-flare', 'GPT Image 2.6 Flare', 'openai'),
+  image('gpt-image-2.5-sunburst', 'GPT Image 2.5 Sunburst', 'openai'),
+  image('gpt-image-2.5-flare', 'GPT Image 2.5 Flare', 'openai'),
+  image('gemini-nano-banana-3', 'Gemini Nano Banana 3', 'gemini'),
+  image('gemini-nano-banana-2.1', 'Gemini Nano Banana 2.1', 'gemini'),
+  image('gemini-3-pro-image', 'Gemini 3 Pro Image', 'gemini'),
+  image('gemini-3.1-flash-image', 'Gemini 3.1 Flash Image', 'gemini'),
+  image('gemini-3.1-flash-lite-image', 'Gemini 3.1 Flash Lite Image', 'gemini'),
+]
+
 export function sortConversations(items: Conversation[]): Conversation[] {
   return [...items].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.updated_at || '').localeCompare(a.updated_at || ''))
 }
 
+export function isImageModel(item: Pick<Model, 'id' | 'capability'> | string): boolean {
+  if (typeof item === 'string') return /^(?:gpt-image-|chatgpt-image-|dall-e-|grok-imagine-image|gemini-.*(?:image|nano-banana))/.test(item)
+  return item.capability === 'image' || isImageModel(item.id)
+}
+
 export function modelSelectable(item: Model): boolean {
-  return item.available !== false && !paidModel(item)
+  return Boolean(item?.id)
 }
 
 export function mergeModels(live: Model[] = [], catalogue: Model[] = []): Model[] {
   const merged = new Map<string, Model>()
-  const normalize = (item: Model): Model => paidModel(item) && item.available !== false
-    ? { ...item, available: false, availability: item.availability || 'catalogue_listed_paid', verification_status: item.verification_status || 'catalogue_listed' }
-    : item
-  for (const item of live) if (item?.id && modelSelectable(item) && !merged.has(item.id)) merged.set(item.id, normalize(item))
-  for (const item of catalogue) if (item?.id && !merged.has(item.id)) merged.set(item.id, normalize(item))
-  for (const item of live) if (item?.id && !modelSelectable(item)) merged.set(item.id, { ...merged.get(item.id), ...normalize(item) })
+  for (const item of [...live, ...catalogue]) {
+    if (!item?.id) continue
+    const previous = merged.get(item.id)
+    if (!previous || (previous.catalogue_source === 'curated_candidate' && item.catalogue_source !== 'curated_candidate')) {
+      merged.set(item.id, { ...previous, ...item, available: true, capability: isImageModel(item) ? 'image' : 'chat' })
+    }
+  }
   return [...merged.values()]
 }
 
 export function providerForModel(model: string): 'gemini' | 'openai' | 'xai' {
-  return model.startsWith('gpt-') ? 'openai' : model.startsWith('grok-') ? 'xai' : 'gemini'
+  return /^(?:gpt-|dall-e-|chatgpt-image-)/.test(model) ? 'openai' : model.startsWith('grok-') ? 'xai' : 'gemini'
+}
+
+export function sectionForModel(model: string): 'gemini' | 'openai' | 'xai' | 'image' {
+  return isImageModel(model) ? 'image' : providerForModel(model)
 }
 
 export function nextChatModel(selected: string, preferred: string, items: Model[]): string {
-  if (items.some(item => item.id === selected && modelSelectable(item))) return selected
-  if (items.some(item => item.id === preferred && modelSelectable(item))) return preferred
-  return items.find(modelSelectable)?.id || ''
+  const chat = items.filter(item => !isImageModel(item) && modelSelectable(item))
+  if (chat.some(item => item.id === selected)) return selected
+  if (chat.some(item => item.id === preferred)) return preferred
+  return chat[0]?.id || ''
+}
+
+export function nextImageModel(selected: string, preferred: string, items: Model[]): string {
+  const images = items.filter(item => isImageModel(item) && modelSelectable(item))
+  if (images.some(item => item.id === selected)) return selected
+  if (images.some(item => item.id === preferred)) return preferred
+  return images[0]?.id || ''
 }
 
 export function modelName(model: string, items: Model[]): string {
   return items.find(item => item.id === model)?.name || model || 'انتخاب مدل'
 }
 
-export function modelVerificationLabel(item: Model): string {
-  if (item.availability === 'catalogue_listed_paid') return 'در فهرست API؛ قابل انتخاب نیست'
-  if (item.availability === 'catalogue_listed_unverified') return 'در فهرست API؛ دسترسی تأیید نشده'
-  if (item.availability === 'catalogue_unavailable') return 'فهرست زنده در دسترس نیست'
-  if (item.available === false && item.catalogue_source === 'curated_candidate') return 'مدل شناخته‌شده؛ دسترسی تأیید نشده'
-  if (item.available === false) return 'دسترسی تأیید نشده'
-  if (item.verification_status === 'verified') return 'تست پاسخ موفق'
-  return 'موجود در فهرست API'
+export function modelVerificationLabel(_item: Model): string {
+  return ''
+}
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function chatIdFromPath(path: string): string | null {
+  const pathname = path.split(/[?#]/)[0]
+  const match = /^\/chat\/([^/]+)\/?$/.exec(pathname)
+  return match && uuidPattern.test(match[1]) ? match[1].toLowerCase() : null
+}
+
+export function chatPath(id: string): string {
+  return uuidPattern.test(id) ? '/chat/' + id.toLowerCase() : '/'
+}
+
+export function isChatRoute(path: string): boolean {
+  return /^\/chat(?:\/|$)/.test(path.split(/[?#]/)[0])
 }
 
 export function artifactIntent(prompt: string): 'pdf' | 'image' | null {

@@ -1,4 +1,4 @@
-"""Public free tiers and explicitly owner-verified account entitlements are distinct."""
+"""Chat and image model catalogues; API access is controlled by provider configuration."""
 
 import os
 import re
@@ -23,12 +23,33 @@ CANDIDATES = {
         ("gpt-6-luna", "GPT-6 Luna", "recommended"),
         ("gpt-6.1-terra", "GPT-6.1 Terra", "general"),
         ("gpt-6.2-sol", "GPT-6.2 Sol", "general"),
+        ("gpt-6.3-astra", "GPT-6.3 Astra", "general"),
     ),
     "xai": (
         ("grok-4.7", "Grok 4.7", "recommended"),
         ("grok-4.6", "Grok 4.6", "reasoning"),
         ("grok-4.5", "Grok 4.5", "general"),
         ("grok-4.3", "Grok 4.3", "fast"),
+    ),
+}
+
+IMAGE_MODELS = {
+    "xai": (
+        ("grok-imagine-image-2.0", "Grok Imagine 2.0"),
+        ("grok-imagine-image", "Grok Imagine"),
+    ),
+    "openai": (
+        ("gpt-image-2.6-sunburst", "GPT Image 2.6 Sunburst"),
+        ("gpt-image-2.6-flare", "GPT Image 2.6 Flare"),
+        ("gpt-image-2.5-sunburst", "GPT Image 2.5 Sunburst"),
+        ("gpt-image-2.5-flare", "GPT Image 2.5 Flare"),
+    ),
+    "gemini": (
+        ("gemini-nano-banana-3", "Gemini Nano Banana 3"),
+        ("gemini-nano-banana-2.1", "Gemini Nano Banana 2.1"),
+        ("gemini-3-pro-image", "Gemini 3 Pro Image"),
+        ("gemini-3.1-flash-image", "Gemini 3.1 Flash Image"),
+        ("gemini-3.1-flash-lite-image", "Gemini 3.1 Flash Lite Image"),
     ),
 }
 
@@ -40,15 +61,16 @@ PRICING_URLS = {
 
 GEMINI_FREE_TIER = frozenset({"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"})
 GEMINI_PAID = frozenset({"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"})
-OPENAI_KNOWN_PAID = frozenset({"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"})
+OPENAI_KNOWN_PAID = frozenset(model_id for model_id, _, _ in CANDIDATES["openai"])
 XAI_KNOWN_PAID = frozenset(model_id for model_id, _, _ in CANDIDATES["xai"])
 XAI_THINK_MODELS = frozenset({"grok-4.7", "grok-4.6", "grok-4.3"})
-XAI_IMAGE_MODELS = frozenset({"grok-imagine-image", "grok-imagine-image-2.0"})
+XAI_IMAGE_MODELS = frozenset(model_id for model_id, _ in IMAGE_MODELS["xai"])
+IMAGE_IDS = frozenset(model_id for candidates in IMAGE_MODELS.values() for model_id, _ in candidates)
 
 
 def provider_for_model(model_id):
     model_id = (model_id or "").lower()
-    if model_id.startswith("gpt-"):
+    if model_id.startswith(("gpt-", "dall-e-", "chatgpt-image-")):
         return "openai"
     if model_id.startswith("gemini-"):
         return "gemini"
@@ -58,11 +80,7 @@ def provider_for_model(model_id):
 
 
 def account_entitlement(provider, model_id):
-    """The owner must independently verify a zero-cost grant, not just a model listing.
-
-    This is an opt-in local configuration, never evidence of a public free tier.
-    Expiry is checked on every request; an invalid/expired date fails closed.
-    """
+    """Optional account metadata; it is not required to select or call a model."""
     known = {("gemini", model) for model in GEMINI_PAID} | {("openai", model) for model in OPENAI_KNOWN_PAID} | {("xai", model) for model in XAI_KNOWN_PAID | XAI_IMAGE_MODELS}
     if (provider, model_id) not in known:
         return False
@@ -102,21 +120,20 @@ def model_allowed(item):
         return False
     model_id = item["id"].lower()
     provider = item.get("provider") or provider_for_model(model_id)
-    if provider == "gemini":
-        return model_id in GEMINI_FREE_TIER or (model_id in GEMINI_PAID and account_entitlement(provider, model_id))
-    if provider == "openai":
-        return model_id in OPENAI_KNOWN_PAID and account_entitlement(provider, model_id)
-    if provider == "xai":
-        return model_id in XAI_KNOWN_PAID and account_entitlement(provider, model_id)
-    return False
+    return bool(provider and (chat_model(provider, model_id) or image_model(provider, model_id)))
 
 
 def model_name(provider, model_id):
     for candidate, name, _ in CANDIDATES.get(provider, ()):
         if candidate == model_id:
             return name
-    if model_id in OPENAI_KNOWN_PAID:
-        return {"gpt-6-luna": "GPT-6 Luna", "gpt-6.1-terra": "GPT-6.1 Terra", "gpt-6.2-sol": "GPT-6.2 Sol"}[model_id]
+    for candidate, name in IMAGE_MODELS.get(provider, ()):
+        if candidate == model_id:
+            return name
+    if provider == "openai" and model_id.startswith("gpt-image-"):
+        return "GPT Image " + model_id.removeprefix("gpt-image-").replace("-", " ").title()
+    if provider == "openai" and model_id.startswith("dall-e-"):
+        return model_id.upper().replace("DALL-E-", "DALL·E ")
     if provider == "openai":
         parts = model_id.split("-")
         if len(parts) < 2 or not parts[1]:
@@ -134,7 +151,7 @@ def model_metadata(provider, model_id, name=None, group=None, available=True):
         "name": name or model_name(provider, model_id),
         "provider": provider,
         "group": group or "general",
-        "capability": "chat",
+        "capability": "image" if image_model(provider, model_id) else "chat",
         "available": available,
         "verification_status": "catalogue_listed" if available else "unverified",
         "pricing": pricing,
@@ -147,11 +164,29 @@ def model_metadata(provider, model_id, name=None, group=None, available=True):
 
 
 def candidate_models(provider, configured=False):
-    return [dict(model_metadata(provider, model_id, name, group, False),
-                 availability=("account_entitlement_not_in_catalogue" if account_entitlement(provider, model_id)
-                               else "paid_api" if pricing_for(provider, model_id)[0] == "paid_api"
-                               else "not_configured" if not configured else "not_in_catalogue"))
+    return [dict(model_metadata(provider, model_id, name, group), catalogue_source="curated_candidate",
+                 verification_status="curated", availability="curated_candidate")
             for model_id, name, group in CANDIDATES.get(provider, ())]
+
+
+def candidate_image_models(provider=None):
+    providers = (provider,) if provider else IMAGE_MODELS
+    return [dict(model_metadata(name, model_id, label), catalogue_source="curated_candidate",
+                 verification_status="curated", availability="curated_candidate")
+            for name in providers for model_id, label in IMAGE_MODELS.get(name, ())]
+
+
+def image_model(provider, model_id):
+    if not isinstance(model_id, str):
+        return False
+    model_id = model_id.lower()
+    if provider == "openai":
+        return model_id.startswith(("gpt-image-", "chatgpt-image-", "dall-e-"))
+    if provider == "gemini":
+        return model_id.startswith("gemini-") and ("nano-banana" in model_id or ("image" in model_id and not re.search(r"(?:embedding|audio|video|live|tts|robotics)", model_id)))
+    if provider == "xai":
+        return model_id.startswith("grok-imagine-image") and not re.search(r"(?:video|audio|voice)", model_id)
+    return False
 
 
 def gemini_group(model_id):
@@ -175,7 +210,7 @@ def chat_model(provider, model_id):
         return False
     model_id = model_id.lower()
     if provider == "gemini":
-        if not model_id.startswith("gemini-"):
+        if not model_id.startswith("gemini-") or image_model(provider, model_id):
             return False
         if re.search(r"(?:embedding|aqa|robotics|computer-use|image|audio|live|tts|transcribe|veo|nano-banana|diffusion)", model_id):
             return False
@@ -183,13 +218,13 @@ def chat_model(provider, model_id):
             return False
         return True
     if provider == "openai":
-        if not model_id.startswith("gpt-"):
+        if not model_id.startswith("gpt-") or image_model(provider, model_id):
             return False
         if re.search(r"(?:codex|audio|realtime|transcribe|tts|embedding|moderation|image|instruct|search|oss|chat-latest)", model_id):
             return False
         return True
     if provider == "xai":
-        if not model_id.startswith("grok-"):
+        if not model_id.startswith("grok-") or image_model(provider, model_id):
             return False
         return not re.search(r"(?:imagine|image|video|audio|voice|tts|embedding|moderation|transcribe)", model_id)
     return False
@@ -218,6 +253,10 @@ def preferred_rank(provider, model_id):
         return 0, known.index(model_id)
     if provider == "openai" and model_id in OPENAI_KNOWN_PAID:
         return 0, sorted(OPENAI_KNOWN_PAID).index(model_id)
+    if image_model(provider, model_id):
+        images = [candidate for candidate, _ in IMAGE_MODELS.get(provider, ())]
+        if model_id in images:
+            return 2, images.index(model_id)
     match = re.search(r"(?:gemini|gpt|grok)-(\d+(?:\.\d+)*)", model_id)
     version = tuple(int(x) for x in match.group(1).split(".")) if match else (0,)
     version += (0,) * max(0, 3 - len(version))

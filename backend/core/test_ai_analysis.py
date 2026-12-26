@@ -40,6 +40,19 @@ class WebsiteAIAnalysisTests(TestCase):
             },
         )
 
+    @patch("core.ai_analysis_views.AIRouter")
+    @patch("core.ai_analysis_views.generate_text")
+    def test_known_gpt_and_grok_report_configuration_not_invalid_model(self, generate, router):
+        router.return_value.provider_name_for_model.return_value = None
+        for model in ("gpt-6-luna", "grok-4.7"):
+            response = self.client.post(reverse("website-audit-ai-analysis", args=[self.audit.id]), data=json.dumps({"model": model}), content_type="application/json")
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["error"], "ai_provider_not_configured")
+        response = self.client.post(reverse("website-audit-ai-analysis", args=[self.audit.id]), data=json.dumps({"model": "gpt-image-2.6-sunburst"}), content_type="application/json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "model_not_available")
+        generate.assert_not_called()
+
     @patch("core.ai_analysis_views.generate_text")
     def test_provider_rate_limit_returns_retryable_http_429(self, generate):
         from core.ai.exceptions import ProviderRateLimitError
