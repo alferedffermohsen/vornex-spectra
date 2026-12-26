@@ -13,6 +13,7 @@ class AIRequest:
     task: str = "general"
     metadata: dict[str, Any] = field(default_factory=dict)
     model: str | None = None
+    thinking_mode: bool = False
 @dataclass
 class AIResponse:
     text: str

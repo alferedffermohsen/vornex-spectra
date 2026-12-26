@@ -89,6 +89,29 @@ class AIModelCatalogTests(TestCase):
         self.assertTrue(data["capabilities"]["chat"]["available"])
 
     @patch("core.ai.views.AIRouter")
+    def test_paid_and_unverified_pricing_models_are_not_exposed(self, router_cls):
+        class Provider:
+            model = "gemini-3.8-flash"
+            def is_configured(self): return True
+        router_cls.return_value._provider.return_value = Provider()
+        router_cls.return_value.all_models.return_value = [
+            {"id": "gpt-6-luna", "provider": "openai", "available": True},
+            {"id": "gemini-3.1-pro-preview", "provider": "gemini", "available": True},
+            {"id": "gemini-3.7-flash", "provider": "gemini", "available": True},
+            {"id": "gemini-4-hydrogen", "provider": "gemini", "available": True},
+        ]
+        router_cls.return_value.registry = {"gemini": Provider, "openai": Provider}
+        router_cls.return_value.default_provider = "gemini"
+        data = self.client.get("/api/ai/models/").json()
+        self.assertEqual([item["id"] for item in data["models"]], ["gemini-4-hydrogen"])
+        self.assertEqual(data["models"][0]["pricing"], "free_tier")
+        self.assertTrue(data["models"][0]["pricing_verified"])
+        self.assertTrue(data["models"][0]["thinking_supported"])
+        self.assertNotIn("gpt-6-luna", [item["id"] for item in data["catalogue"]])
+        self.assertNotIn("gemini-3.1-pro-preview", [item["id"] for item in data["catalogue"]])
+        self.assertTrue(data["capabilities"]["thinking"]["available"])
+
+    @patch("core.ai.views.AIRouter")
     def test_unconfigured_provider_does_not_publish_phantom_default(self, router_cls):
         class Provider:
             model = "gemini-3.8-flash"
@@ -127,7 +150,7 @@ class GeminiVerifiedModelCatalogTests(SimpleTestCase):
         self.assertEqual(ids, ["gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-3.5-flash-lite"])
         self.assertEqual([item["verification_status"] for item in models], ["catalogue_listed"] * 3)
         self.assertEqual(models[1]["group"], "reasoning")
-        self.assertEqual(models[1]["pricing"], "unknown")
+        self.assertEqual(models[1]["pricing"], "paid_api")
         self.assertEqual(models[2]["group"], "fast")
         self.assertNotIn("gemini-3.8-live", ids)
         client.return_value.models.list.assert_called_once()
@@ -138,6 +161,25 @@ class GeminiVerifiedModelCatalogTests(SimpleTestCase):
         from core.ai.providers.gemini import GeminiProvider
         client.return_value.models.list.side_effect = RuntimeError("catalogue unavailable")
         self.assertEqual(GeminiProvider().list_models(), [])
+
+
+class GeminiThinkingTests(SimpleTestCase):
+    @patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"})
+    @patch("core.ai.providers.gemini.genai.Client")
+    def test_think_sets_high_thinking_without_exposing_private_thoughts(self, _client):
+        from core.ai.providers.gemini import GeminiProvider
+        from google.genai import types
+        provider = GeminiProvider()
+        config = provider._build_config(AIRequest("hello", model="gemini-3.5-flash-lite", thinking_mode=True))
+        self.assertEqual(config.thinking_config.thinking_level, types.ThinkingLevel.HIGH)
+        self.assertFalse(config.thinking_config.include_thoughts)
+        self.assertIsNone(provider._build_config(AIRequest("hello", model="gemini-3.5-flash-lite")).thinking_config)
+        self.assertIsNone(provider._build_config(AIRequest("hello", model="gemini-3.1-pro-preview", thinking_mode=True)).thinking_config)
+
+    def test_private_thought_parts_are_never_streamed(self):
+        from core.ai.providers.gemini import GeminiProvider
+        chunk = SimpleNamespace(text="private and public", candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(text="private", thought=True), SimpleNamespace(text="public", thought=False)]))])
+        self.assertEqual(GeminiProvider._visible_text(chunk), "public")
 
 
 class GeminiTransientRecoveryTests(SimpleTestCase):

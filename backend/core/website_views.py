@@ -1,6 +1,7 @@
 import json
 import logging
 import threading
+import uuid
 from django.db import close_old_connections
 from decimal import Decimal
 from django.conf import settings
@@ -51,23 +52,35 @@ def website_audits(request):
     if not settings.DEBUG and not request.user.is_authenticated:
         return _error("authentication_required", 401)
     if request.method == "GET":
-        items = WebsiteAudit.objects.filter(**_owner_filter(request))[:50]
-        return JsonResponse({"items": [_audit_json(item) for item in items]})
+        owned = WebsiteAudit.objects.filter(**_owner_filter(request))
+        return JsonResponse({"items": [_audit_json(item) for item in owned[:50]], "total": owned.count()})
     if request.method == "DELETE":
-        try: payload=json.loads(request.body or b"{}")
-        except (ValueError,UnicodeDecodeError): return _error("invalid_json")
-        if not isinstance(payload,dict): return _error("invalid_json")
-        owned=WebsiteAudit.objects.filter(**_owner_filter(request))
-        if payload.get("all") is True: targets=owned
+        try:
+            payload = json.loads(request.body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return _error("invalid_json")
+        if not isinstance(payload, dict):
+            return _error("invalid_json")
+        owned = WebsiteAudit.objects.filter(**_owner_filter(request))
+        if payload.get("all") is True:
+            targets = owned
         else:
-            ids=payload.get("ids")
-            if not isinstance(ids,list) or not ids or len(ids)>100: return _error("audit_ids_required")
-            targets=owned.filter(id__in=ids)
-        count=0
-        for audit in targets.iterator():
-            if audit.screenshot: audit.screenshot.delete(save=False)
-            audit.delete(); count+=1
-        return JsonResponse({"deleted":count})
+            ids = payload.get("ids")
+            if not isinstance(ids, list) or not ids or len(ids) > 100:
+                return _error("audit_ids_required")
+            if any(not isinstance(item, str) for item in ids):
+                return _error("invalid_audit_ids")
+            try:
+                parsed = {uuid.UUID(item) for item in ids}
+            except (ValueError, AttributeError):
+                return _error("invalid_audit_ids")
+            targets = owned.filter(id__in=parsed)
+        deleted_ids = []
+        with transaction.atomic():
+            for audit in targets.select_for_update().iterator():
+                deleted_ids.append(str(audit.id))
+                audit.delete()
+        return JsonResponse({"deleted": len(deleted_ids), "deleted_ids": deleted_ids})
 
     try:
         payload = json.loads(request.body or b"{}")
@@ -107,12 +120,20 @@ def website_audits(request):
         audit.result = result
         audit.status = WebsiteAudit.Status.COMPLETED
         audit.completed_at = timezone.now()
+        if not WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).exists():
+            return _error("audit_not_found", 404)
         audit.screenshot.save(f"{audit.id}.jpg", ContentFile(inspection["screenshot"]), save=False)
         if inspection.get("mobile_screenshot"):
             audit.mobile_screenshot.save(
                 f"{audit.id}-mobile.jpg", ContentFile(inspection["mobile_screenshot"]), save=False
             )
-        audit.save()
+        if not WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).exists():
+            if audit.screenshot:
+                audit.screenshot.delete(save=False)
+            if audit.mobile_screenshot:
+                audit.mobile_screenshot.delete(save=False)
+            return _error("audit_not_found", 404)
+        audit.save(force_update=True)
 
         if prospect:
             observed_at = timezone.datetime.fromisoformat(result["observed_at"])
@@ -142,13 +163,13 @@ def website_audits(request):
         audit.status = WebsiteAudit.Status.FAILED
         audit.error_code = exc.code
         audit.completed_at = timezone.now()
-        audit.save(update_fields=["status", "error_code", "completed_at", "updated_at"])
+        WebsiteAudit.objects.filter(id=audit.id).update(status=audit.status, error_code=audit.error_code, completed_at=audit.completed_at, updated_at=timezone.now())
         return _error({"code": exc.code, "message": exc.message}, exc.status)
     except Exception:
         audit.status = WebsiteAudit.Status.FAILED
         audit.error_code = "inspection_failed"
         audit.completed_at = timezone.now()
-        audit.save(update_fields=["status", "error_code", "completed_at", "updated_at"])
+        WebsiteAudit.objects.filter(id=audit.id).update(status=audit.status, error_code=audit.error_code, completed_at=audit.completed_at, updated_at=timezone.now())
         return _error({"code": "inspection_failed", "message": "Website inspection could not be completed."}, 502)
     finally:
         _BROWSER_AUDIT_SLOTS.release()
@@ -157,7 +178,9 @@ def website_audits(request):
 def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
     close_old_connections()
     try:
-        audit = WebsiteAudit.objects.get(id=audit_id)
+        audit = WebsiteAudit.objects.filter(id=audit_id).first()
+        if not audit:
+            return
         prospect = Prospect.objects.filter(id=prospect_id, owner=audit.owner).first() if prospect_id else None
 
         def persist_progress(payload):
@@ -166,6 +189,8 @@ def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
         persist_progress({"stage":"starting","message":"آماده‌سازی بررسی سایت","percent":2,"pages_completed":0,"pages_total":max_pages})
         inspection=inspect_website_crawl(target_url,max_pages=max_pages,progress_callback=persist_progress)
         result=inspection["result"]
+        if not WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).exists():
+            return
         audit.final_url=result.get("final_url") or target_url
         audit.http_status=result.get("http_status")
         audit.page_title=(result.get("title") or "")[:300]
@@ -179,7 +204,18 @@ def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
         if inspection.get("mobile_screenshot"):
             audit.mobile_screenshot.save(f"{audit.id}-mobile.jpg",ContentFile(inspection["mobile_screenshot"]),save=False)
         with transaction.atomic():
-            audit.save()
+            changed = WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).update(
+                final_url=audit.final_url, http_status=audit.http_status, page_title=audit.page_title,
+                result=audit.result, status=audit.status, completed_at=audit.completed_at,
+                progress=audit.progress, screenshot=audit.screenshot.name, mobile_screenshot=audit.mobile_screenshot.name,
+                updated_at=timezone.now(),
+            )
+            if not changed:
+                if audit.screenshot:
+                    audit.screenshot.delete(save=False)
+                if audit.mobile_screenshot:
+                    audit.mobile_screenshot.delete(save=False)
+                return
             if prospect:
                 evidence=ProspectEvidence.objects.create(
                     prospect=prospect,kind=ProspectEvidence.Kind.WEBSITE,
@@ -284,8 +320,9 @@ def website_audit_detail(request, audit_id):
     if not audit:
         return _error("audit_not_found", 404)
     if request.method == "DELETE":
+        deleted_id = str(audit.id)
         audit.delete()
-        return JsonResponse({"deleted": True})
+        return JsonResponse({"deleted": True, "deleted_ids": [deleted_id]})
     return JsonResponse(_audit_json(audit, include_result=True))
 
 

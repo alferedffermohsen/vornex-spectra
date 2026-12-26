@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatMessageTime, mergeModels, modelName, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceHost } from '../src/chatState.ts';
+import { formatMessageTime, mergeModels, modelName, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
 
 const model = (id, provider, available = true) => ({ id, name: id.toUpperCase(), provider, available, group: 'general' });
 
@@ -11,12 +11,24 @@ test('pinning sorts first without changing the original conversation list', () =
 });
 
 test('curated unavailable models never override a live entry', () => {
-  const live = [model('gpt-6-luna', 'openai')];
-  const curated = [model('gpt-6-luna', 'openai', false), model('gpt-6.1-terra', 'openai', false)];
+  const live = [model('gemini-4-hydrogen', 'gemini')];
+  const curated = [model('gemini-4-hydrogen', 'gemini', false), model('gemini-3.8-flash', 'gemini', false)];
   const merged = mergeModels(live, curated);
   assert.equal(merged.length, 2);
   assert.equal(merged[0].available, true);
   assert.equal(merged[1].available, false);
+});
+
+test('paid models are hidden and never selected as a fallback', () => {
+  const paid = { ...model('gpt-6-luna', 'openai'), pricing: 'paid_api' };
+  const free = { ...model('gemini-4-hydrogen', 'gemini'), pricing: 'free_tier', pricing_verified: true };
+  assert.deepEqual(mergeModels([paid, free], []), [free]);
+  assert.equal(nextChatModel(paid.id, paid.id, [paid, free]), free.id);
+});
+
+test('source evidence labels distinguish page text from a search snippet', () => {
+  assert.equal(sourceEvidenceLabel({ title: 'A', url: 'https://example.com', evidence_type: 'page_excerpt' }), 'متن صفحه دریافت شد');
+  assert.equal(sourceEvidenceLabel({ title: 'A', url: 'https://example.com', evidence_type: 'search_snippet' }), 'خلاصه موتور جست‌وجو');
 });
 
 test('model labels and provider detection are stable', () => {
@@ -27,9 +39,9 @@ test('model labels and provider detection are stable', () => {
 });
 
 test('new chats retain an available selection or recover to the available default', () => {
-  const live = [model('gemini-3.8-flash', 'gemini'), model('gpt-6-luna', 'openai')];
+  const live = [model('gemini-3.8-flash', 'gemini'), model('gemini-4-hydrogen', 'gemini')];
   const unavailable = model('gemini-3.5-flash-lite', 'gemini', false);
-  assert.equal(nextChatModel('gpt-6-luna', 'gemini-3.8-flash', [...live, unavailable]), 'gpt-6-luna');
+  assert.equal(nextChatModel('gemini-4-hydrogen', 'gemini-3.8-flash', [...live, unavailable]), 'gemini-4-hydrogen');
   assert.equal(nextChatModel('gemini-3.5-flash-lite', 'gemini-3.8-flash', [...live, unavailable]), 'gemini-3.8-flash');
   assert.equal(nextChatModel('', 'missing', live), 'gemini-3.8-flash');
   assert.equal(nextChatModel('', '', [unavailable]), '');

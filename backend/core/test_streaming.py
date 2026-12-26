@@ -62,6 +62,29 @@ class StreamingChatTests(TestCase):
         detail = self.client.get(f"/api/ai/conversations/{assistant.conversation_id}/")
         self.assertEqual(detail.json()["messages"][1]["sources"][0]["title"], "Example")
 
+    @patch("core.ai.views.AIRouter", return_value=_StreamingRouter())
+    def test_think_mode_is_sent_to_provider_and_persisted(self, _router):
+        with patch.object(_StreamingProvider, "generate_stream", autospec=True) as stream:
+            def generate(provider, request):
+                self.assertTrue(request.thinking_mode)
+                self.assertIn("THINK MODE IS ON", request.system_instruction)
+                yield "A concise rationale"
+            stream.side_effect = generate
+            response = self.client.post("/api/ai/chat/stream/", {"prompt": "Analyze options", "model": "gemini-3.8-flash", "thinking_mode": "true"})
+            events = [json.loads(frame[5:].strip()) for frame in b"".join(response.streaming_content).decode().split("\n\n") if frame.startswith("data:")]
+        self.assertTrue(events[0]["thinking_mode"])
+        self.assertTrue(events[-1]["thinking_mode"])
+        assistant = ChatMessage.objects.get(role=ChatMessage.Role.ASSISTANT)
+        self.assertTrue(assistant.thinking_mode)
+        detail = self.client.get(f"/api/ai/conversations/{assistant.conversation_id}/")
+        self.assertTrue(detail.json()["messages"][1]["thinking_mode"])
+
+    @patch("core.ai.views.AIRouter", return_value=_StreamingRouter())
+    def test_paid_model_is_rejected_even_when_explicitly_requested(self, _router):
+        response = self.client.post("/api/ai/chat/stream/", {"prompt": "hello", "model": "gpt-6-luna"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "model_not_available")
+
     @patch("core.ai.views.AIRouter")
     def test_empty_stream_returns_error_without_persisting_an_empty_assistant(self, router):
         router.return_value.provider_for_model.return_value = _EmptyStreamingProvider()

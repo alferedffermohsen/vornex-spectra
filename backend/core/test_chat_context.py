@@ -7,7 +7,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 
 from core.ai.context import build_prompt, conversation_context, live_clock
 from core.ai.types import AIResponse
-from core.models import ChatMessage, Conversation
+from core.models import ChatMessage, Conversation, WebsiteAudit
 
 
 class ClockTests(SimpleTestCase):
@@ -37,6 +37,11 @@ class _Provider:
 
 
 class _Router:
+    default_provider = "gemini"
+    def _provider(self, name):
+        return _Provider() if name == "gemini" else None
+    def all_models(self):
+        return _Provider().list_models()
     def provider_for_model(self, model):
         return _Provider() if model.startswith(("gemini-", "gpt-")) else None
 
@@ -119,6 +124,31 @@ class ConversationContextTests(TestCase):
 
     @patch("core.ai.views.AIRouter", return_value=_Router())
     @patch("core.ai.views.generate_text")
+    def test_historical_paid_model_falls_back_to_free_without_losing_context(self, generate, _router):
+        generate.return_value = AIResponse(text="Continued", provider="gemini", model="gemini-3.8-flash")
+        self.client.force_login(self.owner)
+        response = self.client.post("/api/ai/chat/", data=json.dumps({"prompt": "Continue Beta", "conversation_id": str(self.other.id), "web_search": False}), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(generate.call_args.kwargs["model"], "gemini-3.8-flash")
+        self.assertIn("Beta private brief", generate.call_args.args[0])
+        self.other.refresh_from_db()
+        self.assertEqual(self.other.selected_model, "gemini-3.8-flash")
+
+    @patch("core.ai.views.AIRouter", return_value=_Router())
+    def test_reopening_historical_paid_audit_selects_free_but_preserves_report_model(self, _router):
+        audit = WebsiteAudit.objects.create(owner=self.owner, submitted_url="https://example.com/", status=WebsiteAudit.Status.COMPLETED, result={"ai_analysis": {"model": "gpt-6-luna"}})
+        self.client.force_login(self.owner)
+        response = self.client.post("/api/ai/conversations/from-audit/", data=json.dumps({"audit_id": str(audit.id), "summary": "Historical report", "model": "gpt-6-luna"}), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["model"], "gemini-3.8-flash")
+        self.assertEqual(data["messages"][0]["model"], "gpt-6-luna")
+        self.assertEqual(Conversation.objects.get(id=data["conversation_id"]).selected_model, "gemini-3.8-flash")
+        audit.refresh_from_db()
+        self.assertEqual(audit.result["conversation_id"], data["conversation_id"])
+
+    @patch("core.ai.views.AIRouter", return_value=_Router())
+    @patch("core.ai.views.generate_text")
     def test_empty_non_streaming_response_does_not_create_an_empty_conversation(self, generate, _router):
         generate.return_value = AIResponse(text="  ", provider="gemini", model="gemini-3.8-flash")
         self.client.force_login(self.owner)
@@ -162,10 +192,10 @@ class ConversationContextTests(TestCase):
 
     def test_model_selection_can_be_saved_without_sending_a_message(self):
         self.client.force_login(self.owner)
-        response = self.client.patch(f"/api/ai/conversations/{self.conversation.id}/", data=json.dumps({"model": "gpt-6-luna"}), content_type="application/json")
+        response = self.client.patch(f"/api/ai/conversations/{self.conversation.id}/", data=json.dumps({"model": "gemini-3.5-flash-lite"}), content_type="application/json")
         self.assertEqual(response.status_code, 200)
         self.conversation.refresh_from_db()
-        self.assertEqual(self.conversation.selected_model, "gpt-6-luna")
+        self.assertEqual(self.conversation.selected_model, "gemini-3.5-flash-lite")
         self.assertEqual(self.conversation.messages.count(), 2)
 
     def test_invalid_conversation_id_returns_bad_request(self):
