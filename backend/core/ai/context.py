@@ -34,6 +34,8 @@ def _provider(model):
         return "gemini"
     if model.lower().startswith("gpt-"):
         return "openai"
+    if model.lower().startswith("grok-"):
+        return "xai"
     return ""
 
 

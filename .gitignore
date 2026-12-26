@@ -6,6 +6,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.cache/
 node_modules/
 dist/
 build/

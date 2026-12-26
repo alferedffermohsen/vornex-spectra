@@ -1,10 +1,10 @@
-"""Only models with documented free-tier access are offered in the workspace."""
+"""Public free tiers and explicitly owner-verified account entitlements are distinct."""
 
+import os
 import re
+from datetime import datetime, timezone
 
 
-# Availability still comes exclusively from the live provider catalogue. Pricing
-# below is Google's published Standard free tier, not account entitlement.
 CANDIDATES = {
     "gemini": (
         ("gemini-4-hydrogen", "Gemini 4 Hydrogen", "recommended"),
@@ -14,45 +14,89 @@ CANDIDATES = {
         ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "fast"),
         ("gemini-3-flash-preview", "Gemini 3 Flash Preview", "fast"),
     ),
-    "openai": (),
+    "openai": (("gpt-6-luna", "GPT-6 Luna", "recommended"),),
+    "xai": (
+        ("grok-4.7", "Grok 4.7", "recommended"),
+        ("grok-4.6", "Grok 4.6", "reasoning"),
+        ("grok-4.3", "Grok 4.3", "fast"),
+    ),
 }
 
 PRICING_URLS = {
     "gemini": "https://ai.google.dev/gemini-api/docs/pricing",
     "openai": "https://developers.openai.com/api/docs/pricing",
+    "xai": "https://docs.x.ai/developers/pricing",
 }
 
-# These IDs have explicit Free Tier input/output entries in Google's pricing
-# documentation. Unknown Gemini models are not silently treated as free.
 GEMINI_FREE_TIER = frozenset(model_id for model_id, _, _ in CANDIDATES["gemini"])
 GEMINI_PAID = frozenset({"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"})
 OPENAI_KNOWN_PAID = frozenset({"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"})
+XAI_KNOWN_PAID = frozenset(model_id for model_id, _, _ in CANDIDATES["xai"])
+XAI_IMAGE_MODELS = frozenset({"grok-imagine-image", "grok-imagine-image-2.0"})
+
+
+def provider_for_model(model_id):
+    model_id = (model_id or "").lower()
+    if model_id.startswith("gpt-"):
+        return "openai"
+    if model_id.startswith("gemini-"):
+        return "gemini"
+    if model_id.startswith("grok-"):
+        return "xai"
+    return ""
+
+
+def account_entitlement(provider, model_id):
+    """The owner must independently verify a zero-cost grant, not just a model listing.
+
+    This is an opt-in local configuration, never evidence of a public free tier.
+    Expiry is checked on every request; an invalid/expired date fails closed.
+    """
+    if (provider, model_id) not in {("openai", "gpt-6-luna"), *(("xai", model) for model in XAI_KNOWN_PAID | XAI_IMAGE_MODELS)}:
+        return False
+    configured = {item.strip().lower() for item in os.getenv("AI_VERIFIED_FREE_MODEL_ENTITLEMENTS", "").split(",") if item.strip()}
+    if f"{provider}:{model_id}" not in configured:
+        return False
+    expiry = os.getenv("AI_FREE_ENTITLEMENT_EXPIRES_AT", "").strip()
+    if not expiry:
+        return True
+    try:
+        expires = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        return expires > datetime.now(timezone.utc)
+    except ValueError:
+        return False
 
 
 def pricing_for(provider, model_id):
     if provider == "gemini" and model_id in GEMINI_FREE_TIER:
         return "free_tier", True
-    if provider == "openai" or (provider == "gemini" and model_id in GEMINI_PAID):
+    if account_entitlement(provider, model_id):
+        return "account_entitlement", True
+    if provider in {"openai", "xai"} or (provider == "gemini" and model_id in GEMINI_PAID):
         return "paid_api", True
     return "unknown", False
 
 
 def thinking_supported(provider, model_id):
-    return provider == "gemini" and model_id in GEMINI_FREE_TIER
+    return ((provider == "gemini" and model_id in GEMINI_FREE_TIER)
+            or (provider == "openai" and model_id == "gpt-6-luna")
+            or (provider == "xai" and model_id in XAI_KNOWN_PAID))
 
 
 def model_allowed(item):
     if not isinstance(item, dict) or not isinstance(item.get("id"), str):
         return False
     model_id = item["id"].lower()
-    provider = item.get("provider") or ("openai" if model_id.startswith("gpt-") else "gemini" if model_id.startswith("gemini-") else "")
-    if model_id in OPENAI_KNOWN_PAID:
-        return False
+    provider = item.get("provider") or provider_for_model(model_id)
     if provider == "gemini":
         return model_id in GEMINI_FREE_TIER
-    # A future provider must explicitly verify a free entitlement before it can
-    # be shown. An API key or a catalogue listing alone never proves that.
-    return provider == "openai" and item.get("pricing") in {"free", "free_tier"} and item.get("pricing_verified") is True
+    if provider == "openai":
+        return model_id == "gpt-6-luna" and account_entitlement(provider, model_id)
+    if provider == "xai":
+        return model_id in XAI_KNOWN_PAID and account_entitlement(provider, model_id)
+    return False
 
 
 def model_name(provider, model_id):
@@ -66,6 +110,8 @@ def model_name(provider, model_id):
         if len(parts) < 2 or not parts[1]:
             return model_id
         return "GPT-" + parts[1] + (" " + " ".join(item.title() for item in parts[2:]) if len(parts) > 2 else "")
+    if provider == "xai":
+        return "Grok " + model_id.removeprefix("grok-")
     return model_id.replace("-", " ").title()
 
 
@@ -83,15 +129,18 @@ def model_metadata(provider, model_id, name=None, group=None, available=True):
         "pricing_verified": verified,
         "pricing_url": PRICING_URLS.get(provider, ""),
         "catalogue_source": "live_api" if available else "curated_candidate",
+        "account_entitlement": account_entitlement(provider, model_id),
         "thinking_supported": thinking_supported(provider, model_id),
     }
 
 
 def candidate_models(provider, configured=False):
     return [dict(model_metadata(provider, model_id, name, group, False),
-                 availability="not_configured" if not configured else "not_in_catalogue")
+                 availability=("account_entitlement_not_in_catalogue" if account_entitlement(provider, model_id)
+                               else "paid_api" if pricing_for(provider, model_id)[0] == "paid_api"
+                               else "not_configured" if not configured else "not_in_catalogue"))
             for model_id, name, group in CANDIDATES.get(provider, ())
-            if model_allowed({"id": model_id, "provider": provider})]
+            if model_allowed({"id": model_id, "provider": provider}) or provider == "xai"]
 
 
 def gemini_group(model_id):
@@ -130,6 +179,8 @@ def chat_model(provider, model_id):
         if re.search(r"-20\d{2}(?:-\d{2}-\d{2})?$", model_id):
             return False
         return True
+    if provider == "xai":
+        return model_id in XAI_KNOWN_PAID
     return False
 
 
@@ -139,6 +190,8 @@ def group_for(provider, model_id):
             return group
     if model_id == "gpt-6-luna":
         return "recommended"
+    if provider == "xai":
+        return "reasoning" if model_id == "grok-4.6" else "fast" if model_id == "grok-4.3" else "recommended"
     return gemini_group(model_id) if provider == "gemini" else openai_group(model_id)
 
 

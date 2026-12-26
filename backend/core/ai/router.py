@@ -1,6 +1,7 @@
 import os
 import logging
 
+from .catalogue import model_allowed, provider_for_model
 from .exceptions import AIError, ProviderNotConfigured, ProviderAuthenticationError, ProviderRateLimitError, ProviderUnavailableError
 from .registry import build_provider_registry
 
@@ -30,6 +31,9 @@ class AIRouter:
         if lowered.startswith("gpt-") and "openai" in self.registry:
             provider = self._provider("openai")
             return "openai" if provider and provider.is_configured() else None
+        if lowered.startswith("grok-") and "xai" in self.registry:
+            provider = self._provider("xai")
+            return "xai" if provider and provider.is_configured() else None
         return None
 
     def provider_for_model(self, model=None):
@@ -54,12 +58,20 @@ class AIRouter:
         selected_name = self.provider_name_for_model(request.model) if request.model else None
         if request.model and selected_name is None:
             raise ProviderNotConfigured("The selected model is not available for any configured provider.")
+        if request.model and provider_for_model(request.model) and not model_allowed({"id": request.model}):
+            raise ProviderNotConfigured("This model has no verified free access for this account.")
         names = [selected_name] if selected_name else list(dict.fromkeys([self.default_provider, *self.fallbacks]))
         failures = []
         for name in names:
             current = self._provider(name)
             if current is None or not current.is_configured():
                 failures.append((name, "not_configured"))
+                continue
+            if not request.model and name in {"openai", "xai"} and (not getattr(current, "model", "") or not model_allowed({"id": current.model})):
+                failures.append((name, "no_verified_free_entitlement"))
+                continue
+            if not request.model and name == "gemini" and getattr(current, "model", "") and not model_allowed({"id": current.model}):
+                failures.append((name, "no_verified_free_entitlement"))
                 continue
             try:
                 response = current.generate(request)

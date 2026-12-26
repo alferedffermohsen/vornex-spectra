@@ -45,6 +45,7 @@ class ChatMessage(models.Model):
     sources = models.JSONField(default=list, blank=True)
     search_info = models.JSONField(default=dict, blank=True)
     thinking_mode = models.BooleanField(default=False)
+    artifacts = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

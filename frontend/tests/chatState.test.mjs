@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatMessageTime, mergeModels, modelName, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
+import { artifactIntent, formatMessageTime, mergeModels, modelName, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
 
 const model = (id, provider, available = true) => ({ id, name: id.toUpperCase(), provider, available, group: 'general' });
 
@@ -63,4 +63,25 @@ test('message timestamps are formatted without throwing on invalid values', () =
   assert.equal(formatMessageTime('invalid'), '');
   assert.equal(formatMessageTime(''), '');
   assert.notEqual(formatMessageTime('2026-12-23T18:30:00Z'), '');
+});
+
+test('Grok is identified and paid curated entries remain informational only', () => {
+  assert.equal(providerForModel('grok-4.7'), 'xai');
+  const curated = { ...model('grok-4.7', 'xai', false), pricing: 'paid_api', catalogue_source: 'curated_candidate' };
+  assert.deepEqual(mergeModels([], [curated]), [curated]);
+  assert.equal(nextChatModel(curated.id, curated.id, [curated]), '');
+  assert.deepEqual(mergeModels([{ ...curated, available: true }], []), []);
+});
+
+test('account-verified models are selectable without relabeling the public API as free', () => {
+  const luna = { ...model('gpt-6-luna', 'openai'), pricing: 'account_entitlement', account_entitlement: true };
+  assert.equal(nextChatModel('', luna.id, [luna]), luna.id);
+  assert.deepEqual(mergeModels([luna], []), [luna]);
+});
+
+test('artifact intent is explicit and allows local generation without a chat model', () => {
+  assert.equal(artifactIntent('یک PDF بساز: گزارش فروش'), 'pdf');
+  assert.equal(artifactIntent('Generate an image: VORNEX'), 'image');
+  assert.equal(artifactIntent('آیا می‌توانی PDF بسازی؟'), null);
+  assert.equal(artifactIntent('این فایل را تحلیل کن'), null);
 });
