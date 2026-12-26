@@ -15,7 +15,7 @@ import './Minimal.css'
 import { ArrowLeft, ArrowUpRight, BrainCircuit, ChartNoAxesCombined, Check, ChevronDown, ChevronLeft, CircleHelp, Copy, Download, FileText, FolderOpen, Globe2, History, Image, Link2, LogOut, Menu, MessageSquare, MoreHorizontal, Paperclip, Pencil, Pin, Plus, RefreshCw, Search, ShieldCheck, Sparkles, Target, Trash2, X } from 'lucide-react'
 import { buildAuditMarkdown } from './auditReport'
 import ModelPicker, { type ModelSection } from './ModelPicker'
-import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, mergeModels, modelName, modelSelectable, nextChatModel, nextImageModel, parseSseFrame, providerForModel, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost, type Artifact, type Conversation, type FileItem, type Message, type Model } from './chatState'
+import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, mergeModels, modelFromId, modelName, modelSelectable, nextChatModel, nextImageModel, parseSseFrame, providerForModel, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost, type Artifact, type Conversation, type FileItem, type Message, type Model, type ProviderStatuses } from './chatState'
 type AuditHistoryItem = { id: string; page_title?: string; final_url?: string; submitted_url?: string; created_at: string; http_status?: number | null; status: string }
 type AuditProgress = { percent: number; message: string; stage: string; pages_completed?: number; pages_total?: number; current_url?: string }
 
@@ -39,7 +39,7 @@ const apiErrorMessage = (code: string | undefined, fallback: string) => ({
   ai_provider_error: 'سرویس هوش مصنوعی فعلاً پاسخ‌گو نیست؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.',
   ai_provider_not_configured: 'کلید API هوش مصنوعی تنظیم نشده.',
   ai_not_configured: 'کلید API ارائه‌دهنده انتخاب‌شده تنظیم نشده است.',
-  model_not_available: 'مدل انتخاب‌شده در فهرست زنده این حساب در دسترس نیست.',
+  model_not_available: 'این مدل پشتیبانی نمی‌شود؛ مدل دیگری انتخاب کن.',
   no_configured_models: 'هیچ مدل فعالی متصل نیست؛ کلید ارائه‌دهنده را در تنظیمات سرور بررسی کن.',
   audit_ids_required: 'ابتدا حداقل یک گزارش را انتخاب کن.',
   invalid_audit_ids: 'شناسه گزارش معتبر نیست؛ فهرست را دوباره بارگذاری کن.',
@@ -78,6 +78,7 @@ function App() {
   const [modelProvider, setModelProvider] = useState<ModelSection>('gemini')
   const [modelLoading, setModelLoading] = useState(true)
   const [modelCatalogueError, setModelCatalogueError] = useState(false)
+  const [providerStatuses, setProviderStatuses] = useState<ProviderStatuses>({})
   const [webSearch, setWebSearch] = useState<'auto' | 'on' | 'off'>('auto')
   const [thinking, setThinking] = useState(false)
   const [webSearchOpen, setWebSearchOpen] = useState(false)
@@ -123,6 +124,16 @@ function App() {
   const newChatRequests = useRef(new Map<string, Promise<string | null>>())
   const initialRoute = useRef(false)
   const persistedChats = useRef(new Set<string>())
+  const lastChatModel = useRef('gemini-3.8-flash')
+  const modelRequest = useRef(0)
+  const selectionTouched = useRef(false)
+
+  const rememberModel = useCallback((id: string) => {
+    const item = modelFromId(id)
+    if (!item) return
+    if (isImageModel(item)) setImageModels(current => mergeModels([item], current))
+    else setModels(current => mergeModels([item], current))
+  }, [])
 
   const checkSession = async () => {
     try {
@@ -192,6 +203,10 @@ function App() {
       setModelProvider('gemini')
       setModelLoading(true)
       setModelCatalogueError(false)
+      setProviderStatuses({})
+      lastChatModel.current = 'gemini-3.8-flash'
+      selectionTouched.current = false
+      modelRequest.current += 1
       setPrompt('')
       setFiles([])
       setQuickUrl('')
@@ -370,29 +385,40 @@ function App() {
 
   const loadModels = useCallback(async (chooseProvider = false) => {
     const epoch = sessionEpoch.current
+    const request = ++modelRequest.current
     const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), 12000)
+    const timer = window.setTimeout(() => controller.abort(), 18000)
+    const active = () => epoch === sessionEpoch.current && request === modelRequest.current
     setModelLoading(true)
     setModelCatalogueError(false)
     try {
       const response = await apiFetch('/api/ai/models/', { signal: controller.signal })
       if (!response.ok) throw new Error('model_catalogue_unavailable')
       const data = await readApiJson(response)
-      if (epoch !== sessionEpoch.current) return
+      if (!active()) return
       if (!Array.isArray(data?.models)) throw new Error('invalid_model_catalogue')
+      if (data.providers && typeof data.providers === 'object' && !Array.isArray(data.providers)) setProviderStatuses(data.providers)
+      else setProviderStatuses({})
       const list = mergeModels(data.models, [...(Array.isArray(data.catalogue) ? data.catalogue : []), ...fallbackModels])
       const images = mergeModels(Array.isArray(data.image_models) ? data.image_models : [], fallbackImageModels).filter(isImageModel)
-      setModels(list.filter(item => !isImageModel(item)))
-      setImageModels(images)
+      setModels(current => mergeModels(list, current).filter(item => !isImageModel(item)))
+      setImageModels(current => mergeModels(images, current).filter(isImageModel))
       const nextDefault = data.default_model || data.models.find((item: Model) => modelSelectable(item) && !isImageModel(item))?.id || nextChatModel('', '', list)
       const nextImage = data.default_image_model || nextImageModel('', '', images)
       setDefaultModel(nextDefault)
       setDefaultImageModel(nextImage)
-      setModel(current => isImageModel(current) ? nextImageModel(current, nextImage, images) : nextChatModel(current, nextDefault, list))
-      if (chooseProvider && nextDefault && !chatIdFromPath(window.location.pathname)) setModelProvider(providerForModel(nextDefault))
+      if (nextDefault && !selectionTouched.current && !isImageModel(nextDefault)) lastChatModel.current = nextDefault
+      setModel(current => {
+        if (chooseProvider && !selectionTouched.current && nextDefault) return nextDefault
+        const dynamic = current ? modelFromId(current) : null
+        if (dynamic && !list.some(item => item.id === current) && !images.some(item => item.id === current)) return current
+        return isImageModel(current) ? nextImageModel(current, nextImage, images) : nextChatModel(current, nextDefault, list)
+      })
+      if (chooseProvider && nextDefault && !selectionTouched.current) setModelProvider(providerForModel(nextDefault))
     } catch {
-      if (epoch === sessionEpoch.current) {
+      if (active()) {
         setModelCatalogueError(true)
+        setProviderStatuses({})
         setModels(current => mergeModels([], [...current, ...fallbackModels]))
         setImageModels(current => mergeModels([], [...current, ...fallbackImageModels]).filter(isImageModel))
         setModel(current => current || nextChatModel('', '', fallbackModels))
@@ -400,7 +426,7 @@ function App() {
       }
     } finally {
       window.clearTimeout(timer)
-      if (epoch === sessionEpoch.current) setModelLoading(false)
+      if (active()) setModelLoading(false)
     }
   }, [])
 
@@ -434,6 +460,7 @@ function App() {
     setError('')
     setModel(selected)
     setModelProvider(providerForModel(selected))
+    if (selected && !isImageModel(selected)) lastChatModel.current = selected
     const request = (async () => {
       try {
         const response = await apiFetch('/api/ai/conversations/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, model: selected }) })
@@ -498,26 +525,30 @@ function App() {
       persistedChats.current.add(id)
       setCurrent(data.id || id)
       setMessages(data.messages || [])
-      const selected = isImageModel(data.model || '') ? nextImageModel(data.model, defaultImageModel, imageModels) : nextChatModel(data.model || '', defaultModel, models)
+      if (data.model) rememberModel(data.model)
+      const selected = data.model && modelFromId(data.model) ? data.model : isImageModel(data.model || '') ? nextImageModel(data.model, defaultImageModel, imageModels) : nextChatModel(data.model || '', defaultModel, models)
       setModel(selected)
       if (selected) setModelProvider(sectionForModel(selected))
+      if (data.model) selectionTouched.current = true
+      if (selected && !isImageModel(selected)) lastChatModel.current = selected
     } catch (err) {
       if (epoch === sessionEpoch.current && requestId === openChatRequest.current) setError(err instanceof Error ? err.message : 'بارگذاری گفت‌وگو ناموفق بود.')
     }
-  }, [defaultImageModel, defaultModel, imageModels, models, navigateToChat])
+  }, [defaultImageModel, defaultModel, imageModels, models, navigateToChat, rememberModel])
 
   useEffect(() => {
     if (!authUser || initialRoute.current) return
+    const id = chatIdFromPath(window.location.pathname)
+    if (!id && !isChatRoute(window.location.pathname) && modelLoading) return
     const timer = window.setTimeout(() => {
       if (initialRoute.current) return
       initialRoute.current = true
-      const id = chatIdFromPath(window.location.pathname)
       if (id) void openChat(id, false)
       else if (isChatRoute(window.location.pathname)) setError('آدرس گفتگو معتبر نیست.')
       else void createChat(true)
     }, 0)
     return () => window.clearTimeout(timer)
-  }, [authUser, createChat, openChat])
+  }, [authUser, createChat, modelLoading, openChat])
 
   useEffect(() => {
     if (!authUser) return
@@ -558,7 +589,9 @@ function App() {
 
   const chooseModel = (selected: Model) => {
     if (!modelSelectable(selected)) return
+    selectionTouched.current = true
     if (!selected.thinking_supported) setThinking(false)
+    if (!isImageModel(selected)) lastChatModel.current = selected.id
     setModel(selected.id)
     setModelProvider(sectionForModel(selected.id))
     setModelOpen(false)
@@ -672,7 +705,7 @@ function App() {
 
   const send = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault()
-    if (busy || (!prompt.trim() && (!files.length || isImageModel(model)))) return
+    if (busy || (modelLoading && !artifactIntent(prompt)) || (!prompt.trim() && (!files.length || isImageModel(model)))) return
     if (!model && !artifactIntent(prompt)) {
       setError('ابتدا یک مدل انتخاب کن.')
       return
@@ -760,7 +793,7 @@ function App() {
             completed = true
             if (eventData.conversation_id) { navigateToChat(eventData.conversation_id, !routeRef.current); persistedChats.current.add(eventData.conversation_id) }
             const actual = eventData.model || model
-            if (eventData.model) { setModel(actual); setModelProvider(sectionForModel(actual)) }
+            if (eventData.model) { rememberModel(actual); setModel(actual); setModelProvider(sectionForModel(actual)); if (!isImageModel(actual)) lastChatModel.current = actual }
             if (eventData.model && actual !== model) notify(`پاسخ با مدل ${actual} دریافت شد.`, 'info')
             setMessages(value => value.map(message => message.id === streamId ? { ...message, model: eventData.model || '', provider: eventData.provider || message.provider, created_at: eventData.created_at || message.created_at, sources: eventData.sources || message.sources, search_info: eventData.search_info || message.search_info, thinking_mode: eventData.thinking_mode ?? message.thinking_mode, artifacts: eventData.artifacts || message.artifacts } : message))
             refresh()
@@ -792,7 +825,7 @@ function App() {
         const data = await readApiJson(response)
         if (!active()) return
         if (data.conversation_id) { navigateToChat(data.conversation_id, !routeRef.current); persistedChats.current.add(data.conversation_id) }
-        if (data.model) { setModel(data.model); setModelProvider(sectionForModel(data.model)) }
+        if (data.model) { rememberModel(data.model); setModel(data.model); setModelProvider(sectionForModel(data.model)); if (!isImageModel(data.model)) lastChatModel.current = data.model }
         setMessages(value => [...value, { id: streamId, role: 'assistant', text: data.text, model: data.model, provider: data.provider, created_at: data.created_at, sources: data.sources, search_info: data.search_info, thinking_mode: data.thinking_mode, artifacts: data.artifacts }])
         refresh()
       }
@@ -911,7 +944,8 @@ function App() {
  const modelAvailable=models.some(item=>item.id===model&&modelSelectable(item))||imageModels.some(item=>item.id===model&&modelSelectable(item))
  const thinkingAvailable=!imageMode&&models.some(item=>item.id===model&&item.thinking_supported===true)
  const localArtifact=Boolean(artifactIntent(prompt))
- const enterImageMode=()=>{const selected=nextImageModel(model,defaultImageModel,imageModels);if(selected){const item=imageModels.find(item=>item.id===selected);setModel(selected);setModelProvider('image');setThinking(false);setFiles([]);setModelOpen(false);if(item)saveModel(item);window.setTimeout(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus(),0)}}
+ const enterImageMode=()=>{const selected=nextImageModel(model,defaultImageModel,imageModels);if(selected){selectionTouched.current=true;if(!isImageModel(model))lastChatModel.current=model;const item=imageModels.find(item=>item.id===selected);setModel(selected);setModelProvider('image');setThinking(false);setFiles([]);setModelOpen(false);if(item)saveModel(item);window.setTimeout(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus(),0)}}
+ const exitImageMode=()=>{const selected=nextChatModel(lastChatModel.current,defaultModel,models);if(selected){selectionTouched.current=true;const item=models.find(item=>item.id===selected);setModel(selected);setModelProvider(sectionForModel(selected));setModelOpen(false);if(item)saveModel(item);window.setTimeout(()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus(),0)}}
  const historyMenuConversation=conversations.find(item=>item.id===historyMenu)
  if(authLoading)return <div className="auth-loading" dir="rtl"><div className="auth-orb">V</div><p>در حال بررسی نشست امن...</p></div>
  if(!authUser)return <main className="auth-screen" dir="rtl">{toast&&<div className={"spectra-toast "+toast.kind} role="status" aria-live="polite"><span>{toast.kind==='success'?<Check size={17}/>:toast.kind==='error'?<X size={17}/>:<CircleHelp size={17}/>}</span>{toast.message}<button onClick={()=>setToast(null)} aria-label="بستن"><X size={16}/></button></div>}<form className="auth-card"  onSubmit={submitLogin}><div className="auth-brand"><span>V</span><div><b>VORNEX.</b><small>S P E C T R A</small></div></div><p className="auth-kicker">PRIVATE OWNER WORKSPACE</p><h1>ورود به SPECTRA</h1><p className="auth-description">این محیط خصوصی است. برای دسترسی، با حساب مالک وارد شوید.</p>{authError&&<div className="auth-error" role="alert">{authError}</div>}<label><span>نام کاربری</span><input autoComplete="username" value={loginUsername} onChange={e=>setLoginUsername(e.target.value)} required/></label><label><span>رمز عبور</span><input type="password" autoComplete="current-password" value={loginPassword} onChange={e=>setLoginPassword(e.target.value)} required/></label><button type="submit" disabled={authBusy||!loginUsername.trim()||!loginPassword}>{authBusy?'در حال ورود...':'ورود امن'}</button><small>حساب عمومی وجود ندارد؛ حساب مالک باید از طریق مدیریت محلی Django ساخته شود.</small></form></main>
@@ -936,23 +970,21 @@ function App() {
   {auditHistoryOpen&&<div className="help-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget&&!auditDeleteBusy)setAuditHistoryOpen(false)}}><section ref={auditDialogRef} className="help-dialog audit-history-dialog" role="dialog" aria-modal="true" aria-labelledby="audit-history-title"><button className="help-close" onClick={()=>setAuditHistoryOpen(false)} aria-label="بستن" disabled={auditDeleteBusy}><X size={20}/></button><div className="help-mark"><History size={24}/></div><h2 id="audit-history-title">گزارش‌های ذخیره‌شده سایت</h2><p>نتیجه بررسی لینک‌ها اینجا نگهداری می‌شود؛ لازم نیست برای بازبینی دوباره سایت را اسکن کنی.</p><div className="audit-history-refresh"><span>{auditHistoryTotal>0?`${auditHistoryTotal} گزارش ذخیره‌شده`:''}</span><button type="button" onClick={()=>void loadAuditHistory()} disabled={auditHistoryBusy||auditDeleteBusy}><RefreshCw size={15}/> {auditHistoryBusy?'در حال به‌روزرسانی…':'به‌روزرسانی فهرست'}</button></div>{auditError&&<div className="audit-history-error" role="alert"><span>{auditError}</span><button type="button" onClick={()=>void loadAuditHistory()} disabled={auditHistoryBusy||auditDeleteBusy}>تلاش دوباره</button></div>}{auditDeleteTarget&&<div className="audit-delete-confirm" role="alert"><div><Trash2 size={19}/><b>{auditDeleteTarget.all?'همه گزارش‌ها حذف شوند؟':auditDeleteTarget.ids.length===1?'این گزارش حذف شود؟':`${auditDeleteTarget.ids.length} گزارش حذف شوند؟`}</b></div><p>این کار قابل برگشت نیست و تصاویر وابسته نیز حذف می‌شوند.</p><div><button type="button" onClick={()=>setAuditDeleteTarget(null)} disabled={auditDeleteBusy}>انصراف</button><button type="button" className="danger" disabled={auditDeleteBusy} onClick={()=>void deleteSelectedAudits()}>{auditDeleteBusy?'در حال حذف…':'تأیید حذف'}</button></div></div>}{auditHistoryBusy?<p className="audit-history-loading" role="status"><History size={18}/> در حال بارگذاری گزارش‌ها…</p>:auditHistory.length?<><div className="audit-history-toolbar"><label><input type="checkbox" checked={selectedAuditIds.length===auditHistory.length&&auditHistory.length>0} onChange={e=>setSelectedAuditIds(e.target.checked?auditHistory.map(x=>x.id):[])} disabled={auditDeleteBusy}/> انتخاب همه در این صفحه</label><div><button disabled={!selectedAuditIds.length||auditDeleteBusy} onClick={()=>requestAuditDelete(selectedAuditIds)}><Trash2 size={15}/> حذف انتخاب‌شده‌ها ({selectedAuditIds.length})</button><button disabled={auditDeleteBusy} onClick={()=>requestAuditDelete([],true)}><Trash2 size={15}/> حذف همه {auditHistoryTotal>0?`(${auditHistoryTotal})`:''}</button></div></div><div className="audit-history-list">{auditHistory.map(item=><article key={item.id}><label className="audit-select"><input type="checkbox" aria-label={'انتخاب '+(item.page_title||item.submitted_url||item.id)} checked={selectedAuditIds.includes(item.id)} onChange={()=>toggleAuditSelection(item.id)} disabled={auditDeleteBusy}/></label><div><b>{item.page_title||item.final_url||item.submitted_url}</b><small dir="ltr">{item.final_url||item.submitted_url}</small><small><time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString('fa-IR')}</time> · HTTP {item.http_status??'-'}{item.status==='failed'?' · ناموفق':''}</small></div><div className="audit-row-actions"><button onClick={()=>void reopenAudit(item.id)} disabled={item.status!=='completed'||auditDeleteBusy}><FolderOpen size={16}/> باز کردن</button><button type="button" className="audit-row-delete" aria-label={'حذف گزارش '+(item.page_title||item.submitted_url||item.id)} title="حذف این گزارش" onClick={()=>requestAuditDelete([item.id])} disabled={auditDeleteBusy}><Trash2 size={17}/></button></div></article>)}</div></>:!auditError?<p className="audit-history-empty"><FolderOpen size={22}/> گزارشی ذخیره نشده است.</p>:null}<button className="help-primary" onClick={()=>setAuditHistoryOpen(false)} disabled={auditDeleteBusy}>بستن</button></section></div>}
   {helpOpen&&<div className="help-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setHelpOpen(false)}}><section className="help-dialog" role="dialog" aria-modal="true" aria-labelledby="workspace-help-title"><button className="help-close" onClick={()=>setHelpOpen(false)} aria-label="بستن"><X size={20}/></button><div className="help-mark"><CircleHelp size={24}/></div><h2 id="workspace-help-title">{workspace==='chat'?'راهنمای دستیار هوشمند':workspace==='prospects'?'راهنمای مشتریان بالقوه':'راهنمای حافظه راهبردی و تحلیل نتایج'}</h2>{workspace==='chat'?<><p>این بخش نقطه شروع کار توست. لازم نیست همه ابزارهای دیگر را دستی مدیریت کنی.</p><ul><li><b>لینک سایت:</b> آدرس را وارد کن و از گزینه «تحلیل سایت» برای بررسی واقعی صفحات و شواهد استفاده کن.</li><li><b>تصویر و فایل:</b> اسکرین‌شات، PDF یا سند را پیوست کن؛ برای ساخت خروجی، «یک PDF بساز: ...» بنویس یا از بخش «تولید تصویر» یک مدل تصویری انتخاب کن.</li><li><b>تحلیل:</b> از دستیار بخواه یافته‌ها را اولویت‌بندی کند، اثر تجاری را توضیح دهد و قدم بعدی را پیشنهاد کند.</li><li><b>جست‌وجوی وب:</b> برای خبر و اطلاعات تازه، از دکمه بالای صفحه یا حالت وب در پایین گفتگو استفاده کن؛ منابع با لینک نمایش داده می‌شوند.</li><li><b>تغییر مدل:</b> تاریخچه و فایل‌های همین گفتگو حفظ می‌شوند؛ مدل‌های Gemini، OpenAI و Grok قابل انتخاب‌اند و از کلید ارائه‌دهنده در سرور استفاده می‌کنند.</li><li><b>لینک گفتگو:</b> هر گفتگو آدرس مخصوص خود را دارد؛ می‌توانی همان آدرس را در تب‌های دیگر باز کنی یا از منوی گفتگو کپی کنی.</li><li><b>Think:</b> برای بررسی عمیق‌تر، این حالت را روشن کن؛ فقط نتیجه و دلایل قابل بررسی نمایش داده می‌شود، نه فرآیند خصوصی فکر کردن.</li><li><b>محدودیت:</b> نتیجه باید به شواهد متصل باشد؛ تصمیم و ارسال پیام خارجی با تأیید توست.</li></ul></>:workspace==='prospects'?<><p>این قسمت دفترچه پرونده شرکت‌هایی است که احتمال دارد به مشتری VORNEX تبدیل شوند.</p><ul><li><b>پرونده:</b> نام شرکت و وب‌سایت را ثبت کن؛ در صورت داشتن لینک، تحلیل سایت را اجرا کن.</li><li><b>شواهد:</b> اطلاعات از سایت یا منبع عمومی را با URL ثبت کن؛ ادعاهای بدون منبع قابل اتکا نیستند.</li><li><b>یافته‌ها:</b> مشکلات فنی مشاهده‌شده و اثر احتمالی آن‌ها بر کسب‌وکار را نگه دار.</li><li><b>هوش شرکت:</b> استخراج اطلاعات از شواهد انتخاب‌شده، پیشنهاد اولیه می‌سازد؛ قبل از پذیرش بررسی کن.</li><li><b>ارتباط و نتیجه:</b> پیش‌نویس پیام، تعامل‌ها و نتیجه واقعی را ثبت کن. هیچ پیامی خودکار ارسال نمی‌شود.</li></ul></>:<><p>این بخش قرار است به‌مرور تجربه جذب مشتری را ثبت کند؛ لازم نیست برای هر کار روزمره چیزی وارد کنی.</p><ul><li><b>پروفایل VORNEX:</b> خدمات و مهارت‌های واقعی را مشخص می‌کند تا دستیار چیزی را به‌اشتباه به تو نسبت ندهد.</li><li><b>حافظه راهبردی:</b> فقط درس‌هایی را ثبت کن که از تجربه واقعی جذب مشتری به دست آمده‌اند؛ مثلاً کدام منبع لید باکیفیت‌تری داشته است.</li><li><b>تحلیل نتایج:</b> آمار قراردادهای برده/باخته و پاسخ‌ها را از داده‌های ثبت‌شده جمع می‌کند؛ علت موفقیت را بدون شواهد اثبات نمی‌کند.</li><li><b>اگر هنوز داده نداری:</b> این قسمت را خالی بگذار؛ برای استفاده از دستیار لازم نیست فعلاً دستی آن را پر کنی.</li></ul></>}<button className="help-primary" onClick={()=>setHelpOpen(false)}>متوجه شدم</button></section></div>}
   <main className="main-panel">
-   <header className="topbar"><button className="menu-button" aria-label="باز کردن منوی کناری" onClick={()=>setSidebar(true)}><Menu size={21}/></button><div className="breadcrumbs"><span>Workspace</span><i>/</i><b>{workspace==='chat'?'دستیار هوشمند':workspace==='prospects'?'مشتریان بالقوه':'حافظه راهبردی و تحلیل نتایج'}</b></div><button className="workspace-help" onClick={()=>setHelpOpen(true)} aria-label="راهنمای این بخش" title="راهنمای این بخش"><CircleHelp size={18}/></button><button className="web-search-button" onClick={()=>setWebSearchOpen(true)}><span><Search size={17}/></span> جست‌وجوی وب</button><button className="audit-history-button" onClick={()=>void openAuditHistory()}><FolderOpen size={17}/> گزارش‌ها</button><div className="top-status"><span className="status-dot"/> متصل <div className="user-avatar">{authUser?.slice(0,1).toUpperCase()||'V'}</div><button className="logout-button" onClick={()=>void signOut()}><LogOut size={15}/> خروج</button></div></header>
+   <header className="topbar"><button className="menu-button" aria-label="باز کردن منوی کناری" onClick={()=>setSidebar(true)}><Menu size={21}/></button><div className="breadcrumbs"><span>Workspace</span><i>/</i><b>{workspace==='chat'?'دستیار هوشمند':workspace==='prospects'?'مشتریان بالقوه':'حافظه راهبردی و تحلیل نتایج'}</b></div><button className="workspace-help" onClick={()=>setHelpOpen(true)} aria-label="راهنمای این بخش" title="راهنمای این بخش"><CircleHelp size={18}/></button><button className="web-search-button" onClick={()=>setWebSearchOpen(true)}><span><Search size={17}/></span> جست‌وجوی وب</button><button className="audit-history-button" onClick={()=>void openAuditHistory()}><FolderOpen size={17}/> گزارش‌ها</button><div className="top-status"><span className="status-dot"/> نشست امن <div className="user-avatar">{authUser?.slice(0,1).toUpperCase()||'V'}</div><button className="logout-button" onClick={()=>void signOut()}><LogOut size={15}/> خروج</button></div></header>
    {workspace==='prospects'?<div className="workspace-scroll"><Prospects/></div>:workspace==='strategy'?<div className="workspace-scroll"><Strategy/></div>:<section className="chat-scroll">
     {messages.length===0?<div className="welcome">
-     <div className="eyebrow"><span/> VORNEX / BUSINESS INTELLIGENCE <span/></div>
-     <div className="welcome-orb" aria-hidden="true"><i/><i/><i/><span><Sparkles size={34}/></span></div>
-     <h1>از وب‌سایت تا <em>فرصت تجاری</em></h1><p className="welcome-description">SPECTRA اطلاعات عمومی، ساختار وب‌سایت و نشانه‌های فنی را بررسی می‌کند تا فرصت‌های واقعی همکاری را پیدا کنی؛ همراه با شواهد، اولویت و اقدام پیشنهادی.</p><form className="welcome-url-tool" onSubmit={e=>{e.preventDefault();void analyzeLink(quickUrl.trim())}}>
+     <div className="welcome-hero"><div className="welcome-copy"><div className="eyebrow"><span/> VORNEX / BUSINESS INTELLIGENCE <span/></div><h1>از وب‌سایت تا <em>فرصت تجاری</em></h1><p className="welcome-description">SPECTRA اطلاعات عمومی، ساختار وب‌سایت و نشانه‌های فنی را بررسی می‌کند تا فرصت‌های واقعی همکاری را پیدا کنی؛ همراه با شواهد، اولویت و اقدام پیشنهادی.</p><div className="welcome-caption"><span/> دستیار خصوصی برای تصمیم‌های بهتر</div></div><div className="welcome-visual" aria-hidden="true"><div className="welcome-orb"><i/><i/><i/><span><Sparkles size={34}/></span></div><span className="welcome-visual-caption">SPECTRA / SIGNAL TO ACTION</span></div></div><form className="welcome-url-tool" onSubmit={e=>{e.preventDefault();void analyzeLink(quickUrl.trim())}}>
       <div className="welcome-url-copy"><b><Globe2 size={18}/> تحلیل یک وب‌سایت را شروع کن</b><span>لینک سایت را وارد کن؛ SPECTRA صفحات عمومی را بررسی می‌کند و فرصت‌های مستند را گزارش می‌دهد.</span></div>
-      <div className="welcome-url-input"><input dir="ltr" type="url" inputMode="url" placeholder="https://company.com" value={quickUrl} onChange={e=>setQuickUrl(e.target.value)}/><button type="submit" disabled={!/^https?:\/\//i.test(quickUrl.trim())||aiReviewBusy||busy}>{aiReviewBusy?'در حال بررسی...':'شروع تحلیل سایت'}<ArrowLeft size={15}/></button></div></form>
+      <div className="welcome-url-input"><input dir="ltr" type="url" inputMode="url" aria-label="آدرس وب‌سایت" placeholder="https://company.com" value={quickUrl} onChange={e=>setQuickUrl(e.target.value)}/><button type="submit" disabled={!/^https?:\/\//i.test(quickUrl.trim())||aiReviewBusy||busy}>{aiReviewBusy?'در حال بررسی...':'شروع تحلیل سایت'}<ArrowLeft size={15}/></button></div></form>
      <div className="capabilities"><span><Search size={15}/> تحقیق و تحلیل</span><i/><span><ShieldCheck size={15}/> مبتنی بر شواهد</span><i/><span><Sparkles size={15}/> چندرسانه‌ای</span></div>
-     <div className="starter-grid">{starter.map(({icon:Icon,title,description})=><button key={title} className={title==='جست‌وجوی وب'?'starter-search':''} onClick={()=>{if(title==='جست‌وجوی وب'){setWebSearch('on');setWebSearchOpen(true)}else if(title==='تولید تصویر'){enterImageMode()}else applyStarter(description)}}><span className="starter-icon"><Icon size={20}/></span><span className="starter-copy"><b>{title}</b><small>{description}</small></span><i><ChevronLeft size={19}/></i></button>)}</div><div className="welcome-secondary-actions"><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک PDF بساز: ')}><FileText size={14}/> ساخت PDF</button><button type="button" className="welcome-secondary" onClick={()=>fileRef.current?.click()}><Paperclip size={14}/> افزودن فایل</button><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک پیام حرفه‌ای لینکدین بر اساس اطلاعات واقعی مخاطب بنویس.')}><MessageSquare size={14}/> پیام لینکدین</button></div>
+     <div className="starter-heading"><span>از کجا شروع کنیم؟</span><small>ابزارهای آماده برای شروع کار</small></div><div className="starter-grid">{starter.map(({icon:Icon,title,description},index)=><button key={title} className={title==='جست‌وجوی وب'?'starter-search':''} onClick={()=>{if(title==='جست‌وجوی وب'){setWebSearch('on');setWebSearchOpen(true)}else if(title==='تولید تصویر'){enterImageMode()}else applyStarter(description)}}><span className="starter-icon"><Icon size={20}/></span><span className="starter-copy"><b>{title}</b><small>{description}</small></span><i><span className="starter-index">0{index+1}</span><ChevronLeft size={19}/></i></button>)}</div><div className="welcome-secondary-actions"><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک PDF بساز: ')}><FileText size={14}/> ساخت PDF</button><button type="button" className="welcome-secondary" onClick={()=>fileRef.current?.click()}><Paperclip size={14}/> افزودن فایل</button><button type="button" className="welcome-secondary" onClick={()=>applyStarter('یک پیام حرفه‌ای لینکدین بر اساس اطلاعات واقعی مخاطب بنویس.')}><MessageSquare size={14}/> پیام لینکدین</button></div>
     </div>:<div className="conversation"><div className="conversation-title"><span><MessageSquare size={17}/> گفتگوی جاری <i><Sparkles size={14}/></i></span><div className="conversation-tools"><small>{messages.length} پیام · حافظه فقط همین گفتگو</small>{current&&<button type="button" aria-label="کپی لینک گفتگو" title="کپی لینک گفتگو" onClick={()=>void copyText(window.location.origin+chatPath(current),'current-chat-link')}>{copiedAction==='current-chat-link'?<Check size={15}/>:<Link2 size={15}/>}</button>}</div></div>{messages.map(m=><article className={'message '+m.role} key={m.id}><div className="message-avatar" aria-hidden="true">{m.role==='assistant'?<Sparkles size={18}/>: (authUser?.slice(0,1).toUpperCase()||'V')}</div><div className="message-content"><div className="message-label"><b>{m.role==='assistant'?'SPECTRA':'شما'}</b>{m.role==='assistant'&&<small>{m.model?modelName(m.model,[...models,...imageModels]):m.provider==='local'?'ابزار محلی SPECTRA':'مدل نامشخص'}</small>}{m.role==='assistant'&&m.thinking_mode&&<span className="thinking-badge"><BrainCircuit size={13}/> Think</span>}{m.created_at&&<time dateTime={m.created_at}>{formatMessageTime(m.created_at)}</time>}</div><Suspense fallback={<div className="markdown-loading">در حال آماده‌سازی نمایش متن...</div>}><ChatMarkdown text={m.text} copyText={copyText} copiedAction={copiedAction}/></Suspense>{m.role==='assistant'&&m.sources&&m.sources.length>0&&<details className="message-sources"><summary><span><Globe2 size={16}/> منابع وب <small>{m.sources.length}</small></span><ChevronDown size={17}/></summary><ul>{m.sources.filter(source=>safeSourceUrl(source.url)).map(source=><li key={source.url}><a href={safeSourceUrl(source.url)} target="_blank" rel="noopener noreferrer"><b>{source.title}</b><small dir="ltr">{sourceHost(source.url)} <ArrowUpRight size={13}/></small></a><span className="source-evidence">{source.authority==='official'?'منبع رسمی · ':''}{sourceEvidenceLabel(source)}</span></li>)}</ul></details>}{m.role==='assistant'&&m.search_info?.state==='unavailable'&&<p className="search-unavailable">جست‌وجوی زنده در دسترس نبود؛ این پاسخ بر منابع زنده تأیید نشده است.</p>}{m.role==='assistant'&&m.search_info?.state==='no_results'&&<p className="search-unavailable">جست‌وجو انجام شد، اما منبع مرتبطی پیدا نشد؛ اطلاعات تازه تأیید نشده‌اند.</p>}{m.role==='assistant'&&m.text&&<div className="message-actions"><button type="button" onClick={()=>void copyText(m.text,m.id)}>{copiedAction===m.id?<Check size={14}/>:<Copy size={14}/>} {copiedAction===m.id?'کپی شد':'کپی پاسخ'}</button></div>}{m.file_items?.length?m.file_items.map(file=><button type="button" className="message-file" key={file.id} onClick={()=>void downloadFile(file)}><FileText size={15}/><span>{file.name}</span><Download size={14}/></button>):m.files?.map(f=><div className="message-file" key={f}><FileText size={15}/> {f}</div>)}{m.artifacts?.map(file=><div className="message-artifact" key={file.id}><span className="artifact-icon">{file.kind==='image'?<Image size={21}/>:<FileText size={21}/>}</span><div><b>{file.name}</b><small>{file.kind==='image'?'تصویر':'PDF'} · {Math.max(1,Math.ceil(file.size/1024))} KB{file.source==='local'?' · ابزار محلی':''}</small></div><button type="button" onClick={()=>void downloadFile(file)}><Download size={16}/> دانلود</button></div>)}</div></article>)}{busy&&(messages[messages.length-1]?.role==='user'||!messages[messages.length-1]?.text)&&<article className="message assistant"><div className="message-avatar"><Sparkles size={18}/></div><div className="message-content"><div className="message-label">SPECTRA</div><div className="typing"><i/><i/><i/><span>{webSearch==='on'||messages[messages.length-1]?.search_info?.state==='searching'?'در حال جست‌وجو و آماده‌سازی پاسخ':thinking?'در حال بررسی عمیق‌تر و آماده‌سازی پاسخ':'در حال تحلیل و آماده‌سازی پاسخ'}</span></div></div></article>}<div ref={bottomRef}/></div>}
    </section>}
    {workspace==='chat'&&<footer className="composer-area">
     {error&&<div className="error-box">{error}</div>}
     {files.length>0&&<div className="file-queue">{files.map((f,i)=><div key={f.name+i}><FileText size={15}/> {f.name}<button aria-label={'حذف '+f.name} onClick={()=>setFiles(v=>v.filter((_,n)=>n!==i))}><X size={14}/></button></div>)}</div>}
-    <div className="composer-tools"><ModelPicker open={modelOpen} busy={busy} model={model} models={models} imageModels={imageModels} section={modelProvider} loading={modelLoading} catalogueError={modelCatalogueError} menuRef={modelMenuRef} onToggle={()=>{if(!modelOpen&&model)setModelProvider(sectionForModel(model));setModelOpen(value=>!value)}} onClose={()=>setModelOpen(false)} onSection={setModelProvider} onChoose={chooseModel} onRetry={()=>void loadModels()}/><div className="composer-options"><button type="button" className={'image-mode-toggle '+(imageMode?'active':'')} aria-pressed={imageMode} onClick={()=>{if(imageMode){setModelProvider('image');setModelOpen(true)}else enterImageMode()}}><Image size={16}/> تولید تصویر</button><button type="button" className={'web-toggle '+webSearch} aria-pressed={webSearch==='on'} title="خودکار: برای اخبار و پرسش‌های تازه؛ روشن: جست‌وجوی اجباری؛ خاموش: بدون جست‌وجو" onClick={()=>setWebSearch(value=>value==='auto'?'on':value==='on'?'off':'auto')}><span><Globe2 size={15}/></span>{webSearch==='on'?'وب روشن':webSearch==='off'?'وب خاموش':'وب: خودکار'}</button><button type="button" className={'think-toggle '+(thinking?'active':'')} aria-pressed={thinking} aria-label="حالت Think" title={thinkingAvailable?'Think: بررسی عمیق‌تر و استدلال قابل بررسی؛ فکر خصوصی نمایش داده نمی‌شود.':'این مدل از حالت Think پشتیبانی نمی‌کند.'} disabled={busy||!thinkingAvailable} onClick={()=>setThinking(value=>!value)}><BrainCircuit size={16}/><span>Think</span>{thinking&&<i/>}</button><span className="model-hint">{imageMode?'تولید تصویر با مدل انتخاب‌شده':'حافظه فقط همین گفتگو'}</span></div></div>
-    {detectedUrl&&<div className="link-analysis-action"><span><Link2 size={15}/> لینک سایت شناسایی شد</span><button type="button" onClick={()=>void analyzeLink()} disabled={aiReviewBusy||busy}><Sparkles size={15}/>{aiReviewBusy?'در حال بررسی و تحلیل...':'تحلیل کامل سایت'}</button></div>}{aiReviewBusy&&auditProgress&&<div className="audit-progress audit-progress-compact" role="status" aria-live="polite"><div className="audit-progress-heading"><span>{auditProgress.message}</span><b>{auditProgress.percent}%</b></div><div className="audit-progress-track" dir="ltr"><i style={{width:`${auditProgress.percent}%`}}/></div><div className="audit-progress-meta"><span>{auditProgress.pages_completed!==undefined?`${auditProgress.pages_completed} صفحه بررسی‌شده`: 'در حال آماده‌سازی'}</span><span>{auditProgress.pages_total?`هدف: ${auditProgress.pages_total} صفحه`: 'تحلیل تجاری و جمع‌بندی'}</span></div>{auditProgress.current_url&&<small className="audit-progress-url" dir="ltr">{auditProgress.current_url}</small>}</div>}<form className="composer" onSubmit={send}><input ref={fileRef} type="file" multiple accept="image/png,image/jpeg,image/webp,application/pdf,.docx,.xlsx,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py,.sql" hidden onChange={addFiles}/>{!imageMode&&<button type="button" className="attach-button" aria-label="افزودن فایل" title="افزودن فایل" onClick={()=>fileRef.current?.click()}><Paperclip size={20}/></button>}<textarea dir="auto" value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void send()}}} placeholder={imageMode?'تصویری را که می‌خواهی بسازی توصیف کن...':'پیام خود را بنویسید یا فایل و تصویر پیوست کنید...'} rows={1}/><button className="send-button" type="submit" aria-label={imageMode?'تولید تصویر':'ارسال پیام'} title={imageMode?'تولید تصویر':'ارسال پیام'} disabled={busy||(!modelAvailable&&!localArtifact)||(!prompt.trim()&&(imageMode||!files.length))}><SendIcon/></button></form>
+    <div className="composer-tools"><ModelPicker open={modelOpen} busy={busy} model={model} models={models} imageModels={imageModels} section={modelProvider} loading={modelLoading} catalogueError={modelCatalogueError} providers={providerStatuses} menuRef={modelMenuRef} onToggle={()=>{if(!modelOpen&&model)setModelProvider(sectionForModel(model));setModelOpen(value=>!value)}} onClose={()=>setModelOpen(false)} onSection={setModelProvider} onChoose={chooseModel} onRetry={()=>void loadModels()}/><div className="composer-options"><button type="button" className={'image-mode-toggle '+(imageMode?'active':'')} aria-pressed={imageMode} onClick={()=>{if(imageMode)exitImageMode();else enterImageMode()}}><Image size={16}/> تولید تصویر</button><button type="button" className={'web-toggle '+webSearch} aria-pressed={webSearch==='on'} title="خودکار: برای اخبار و پرسش‌های تازه؛ روشن: جست‌وجوی اجباری؛ خاموش: بدون جست‌وجو" onClick={()=>setWebSearch(value=>value==='auto'?'on':value==='on'?'off':'auto')}><span><Globe2 size={15}/></span>{webSearch==='on'?'وب روشن':webSearch==='off'?'وب خاموش':'وب: خودکار'}</button><button type="button" className={'think-toggle '+(thinking?'active':'')} aria-pressed={thinking} aria-label="حالت Think" title={thinkingAvailable?'Think: بررسی عمیق‌تر و استدلال قابل بررسی؛ فکر خصوصی نمایش داده نمی‌شود.':'این مدل از حالت Think پشتیبانی نمی‌کند.'} disabled={busy||!thinkingAvailable} onClick={()=>setThinking(value=>!value)}><BrainCircuit size={16}/><span>Think</span>{thinking&&<i/>}</button><span className="model-hint">{imageMode?'تولید تصویر با مدل انتخاب‌شده':'حافظه فقط همین گفتگو'}</span></div></div>
+    {detectedUrl&&<div className="link-analysis-action"><span><Link2 size={15}/> لینک سایت شناسایی شد</span><button type="button" onClick={()=>void analyzeLink()} disabled={aiReviewBusy||busy}><Sparkles size={15}/>{aiReviewBusy?'در حال بررسی و تحلیل...':'تحلیل کامل سایت'}</button></div>}{aiReviewBusy&&auditProgress&&<div className="audit-progress audit-progress-compact" role="status" aria-live="polite"><div className="audit-progress-heading"><span>{auditProgress.message}</span><b>{auditProgress.percent}%</b></div><div className="audit-progress-track" dir="ltr"><i style={{width:`${auditProgress.percent}%`}}/></div><div className="audit-progress-meta"><span>{auditProgress.pages_completed!==undefined?`${auditProgress.pages_completed} صفحه بررسی‌شده`: 'در حال آماده‌سازی'}</span><span>{auditProgress.pages_total?`هدف: ${auditProgress.pages_total} صفحه`: 'تحلیل تجاری و جمع‌بندی'}</span></div>{auditProgress.current_url&&<small className="audit-progress-url" dir="ltr">{auditProgress.current_url}</small>}</div>}<form className="composer" onSubmit={send}><input ref={fileRef} type="file" multiple accept="image/png,image/jpeg,image/webp,application/pdf,.docx,.xlsx,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py,.sql" hidden onChange={addFiles}/>{!imageMode&&<button type="button" className="attach-button" aria-label="افزودن فایل" title="افزودن فایل" onClick={()=>fileRef.current?.click()}><Paperclip size={20}/></button>}<textarea dir="auto" aria-label={imageMode?'توضیح تصویر':'پیام به SPECTRA'} value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void send()}}} placeholder={imageMode?'تصویری را که می‌خواهی بسازی توصیف کن...':'پیام خود را بنویسید یا فایل و تصویر پیوست کنید...'} rows={1}/><button className="send-button" type="submit" aria-label={imageMode?'تولید تصویر':'ارسال پیام'} title={imageMode?'تولید تصویر':'ارسال پیام'} disabled={busy||(modelLoading&&!localArtifact)||(!modelAvailable&&!localArtifact)||(!prompt.trim()&&(imageMode||!files.length))}><SendIcon/></button></form>
     <div className="composer-foot"><span>Enter برای ارسال · Shift + Enter برای خط جدید</span><span>پاسخ‌های هوش مصنوعی را در موارد مهم بررسی کن.</span></div>
    </footer>}
   </main>

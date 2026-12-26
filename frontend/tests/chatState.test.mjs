@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, mergeModels, modelName, modelSelectable, modelVerificationLabel, nextChatModel, nextImageModel, parseSseFrame, providerForModel, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
+import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, mergeModels, modelFromId, modelName, modelSelectable, modelVerificationLabel, nextChatModel, nextImageModel, parseSseFrame, providerForModel, providerStatusMessage, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
 
 const model = (id, provider, available = true) => ({ id, name: id.toUpperCase(), provider, available, group: 'general' });
 
@@ -125,4 +125,31 @@ test('artifact intent is explicit and allows local generation without a chat mod
   assert.equal(artifactIntent('Generate an image: VORNEX'), 'image');
   assert.equal(artifactIntent('آیا می‌توانی PDF بسازی؟'), null);
   assert.equal(artifactIntent('این فایل را تحلیل کن'), null);
+});
+
+test('provider diagnostics distinguish a configured but unavailable Grok catalogue', () => {
+  assert.equal(providerStatusMessage({ configured: true, catalogue_status: 'unavailable', catalogue_message: 'فهرست Grok در دسترس نیست.' }), 'فهرست Grok در دسترس نیست.');
+  assert.equal(providerStatusMessage({ configured: false, catalogue_status: 'not_configured' }), 'کلید این ارائه‌دهنده در بک‌اند تنظیم نشده است.');
+  assert.equal(providerStatusMessage({ configured: true, catalogue_status: 'available' }), '');
+  assert.match(providerStatusMessage({ configured: true, catalogue_status: 'partial' }), /بخشی/);
+});
+
+test('live model metadata takes precedence over curated and dynamic metadata', () => {
+  const live = { ...model('grok-4.7', 'xai'), catalogue_source: 'live_api', name: 'Live Grok' };
+  const curated = { ...model('grok-4.7', 'xai'), catalogue_source: 'curated_candidate', name: 'Curated Grok' };
+  assert.equal(mergeModels([live], [curated])[0].name, 'Live Grok');
+  assert.equal(mergeModels([model('grok-4.7', 'xai')], [curated])[0].name, 'GROK-4.7');
+  assert.equal(mergeModels([curated], [live])[0].name, 'Live Grok');
+});
+
+test('stored dynamic Grok models can be restored without losing provider identity', () => {
+  assert.equal(modelFromId('grok-9-preview').provider, 'xai');
+  assert.equal(modelFromId('grok-imagine-image-9').capability, 'image');
+  assert.equal(modelFromId('unknown'), null);
+  assert.equal(modelFromId('grok-4.5').thinking_supported, true);
+  assert.equal(modelFromId('grok-4.5-latest').thinking_supported, true);
+  assert.equal(modelFromId('grok-4.7-2026-12-23').thinking_supported, true);
+  assert.equal(modelFromId('grok-9-preview').thinking_supported, false);
+  assert.equal(nextChatModel('grok-9-preview', 'gemini-3.8-flash', fallbackModels), 'grok-9-preview');
+  assert.equal(nextImageModel('grok-imagine-image-9', '', fallbackImageModels), 'grok-imagine-image-9');
 });
