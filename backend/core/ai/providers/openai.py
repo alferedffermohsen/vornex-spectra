@@ -27,7 +27,7 @@ class OpenAIProvider(AIProvider):
     def is_configured(self):
         return bool(self.api_key)
 
-    def _request(self, path, payload=None, stream=False):
+    def _request(self, path, payload=None, stream=False, timeout=None):
         data = json.dumps(payload).encode() if payload is not None else None
         request = urllib.request.Request(
             self.API + path, data=data,
@@ -36,7 +36,7 @@ class OpenAIProvider(AIProvider):
             method="POST" if payload is not None else "GET",
         )
         try:
-            return urllib.request.urlopen(request, timeout=self.timeout)
+            return urllib.request.urlopen(request, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as exc:
             body = exc.read(2000).decode("utf-8", "replace")
             logger.warning("OpenAI API failed: status=%s body=%s", exc.code, body[:400])
@@ -54,7 +54,7 @@ class OpenAIProvider(AIProvider):
         if not self.is_configured():
             return []
         try:
-            with self._request("/models") as response:
+            with self._request("/models", timeout=min(self.timeout, 8)) as response:
                 raw = json.load(response).get("data", [])
             ids = [item.get("id", "") for item in raw if isinstance(item, dict) and chat_model(self.name, item.get("id"))]
             ids.sort(key=lambda model: preferred_rank(self.name, model))

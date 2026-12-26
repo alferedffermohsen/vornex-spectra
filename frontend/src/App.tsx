@@ -13,7 +13,7 @@ import './Studio.css'
 import './ChatDark.css'
 import { ArrowLeft, ArrowUpRight, BrainCircuit, ChartNoAxesCombined, Check, ChevronDown, ChevronLeft, CircleHelp, Copy, Download, FileText, FolderOpen, Globe2, History, Image, Link2, LogOut, Menu, MessageSquare, MoreHorizontal, Paperclip, Pencil, Pin, Plus, RefreshCw, Search, Send, ShieldCheck, Sparkles, Target, Trash2, X } from 'lucide-react'
 import { buildAuditMarkdown } from './auditReport'
-import { artifactIntent, formatMessageTime, mergeModels, modelName, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost, type Artifact, type Conversation, type FileItem, type Message, type Model } from './chatState'
+import { artifactIntent, fallbackModels, formatMessageTime, mergeModels, modelName, modelSelectable, modelVerificationLabel, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost, type Artifact, type Conversation, type FileItem, type Message, type Model } from './chatState'
 type AuditHistoryItem = { id: string; page_title?: string; final_url?: string; submitted_url?: string; created_at: string; http_status?: number | null; status: string }
 type AuditProgress = { percent: number; message: string; stage: string; pages_completed?: number; pages_total?: number; current_url?: string }
 
@@ -75,13 +75,14 @@ function App() {
   const [prompt, setPrompt] = useState('')
   const [files, setFiles] = useState<File[]>([])
   const [quickUrl, setQuickUrl] = useState('')
-  const [models, setModels] = useState<Model[]>([])
+  const [models, setModels] = useState<Model[]>(fallbackModels)
   const [model, setModel] = useState('')
   const [defaultModel, setDefaultModel] = useState('')
   const [modelGroup, setModelGroup] = useState('all')
   const [modelProvider, setModelProvider] = useState<'gemini' | 'openai' | 'xai'>('gemini')
   const [modelLoading, setModelLoading] = useState(true)
-  const [providerStatus, setProviderStatus] = useState<Record<string, { configured: boolean; selectable_models: number; catalogue_models?: number }>>({})
+  const [modelCatalogueError, setModelCatalogueError] = useState(false)
+  const [providerStatus, setProviderStatus] = useState<Record<string, { configured: boolean; selectable_models: number; catalogue_models?: number; catalogue_status?: string }>>({})
   const [webSearch, setWebSearch] = useState<'auto' | 'on' | 'off'>('auto')
   const [thinking, setThinking] = useState(false)
   const [webSearchOpen, setWebSearchOpen] = useState(false)
@@ -186,10 +187,11 @@ function App() {
       setConversations([])
       setModel('')
       setDefaultModel('')
-      setModels([])
+      setModels(fallbackModels)
       setModelProvider('gemini')
       setProviderStatus({})
       setModelLoading(true)
+      setModelCatalogueError(false)
       setPrompt('')
       setFiles([])
       setQuickUrl('')
@@ -363,23 +365,36 @@ function App() {
 
   const loadModels = useCallback(async (chooseProvider = false) => {
     const epoch = sessionEpoch.current
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 12000)
+    setModelLoading(true)
+    setModelCatalogueError(false)
     try {
-      const response = await apiFetch('/api/ai/models/')
-      if (!response.ok) return
+      const response = await apiFetch('/api/ai/models/', { signal: controller.signal })
+      if (!response.ok) throw new Error('model_catalogue_unavailable')
       const data = await readApiJson(response)
       if (epoch !== sessionEpoch.current) return
-      if (Array.isArray(data?.models)) {
-        const list = mergeModels(data.models, data.catalogue || [])
-        setModels(list)
-        if (data.providers) setProviderStatus(data.providers)
-        const nextDefault = data.default_model || data.models.find((item: Model) => item.available !== false)?.id || ''
-        setDefaultModel(nextDefault)
-        setModel(current => nextChatModel(current, nextDefault, list))
-        if (chooseProvider && nextDefault) setModelProvider(providerForModel(nextDefault))
-        else if (chooseProvider && data.providers?.xai?.configured && !data.providers?.gemini?.configured) setModelProvider('xai')
+      if (!Array.isArray(data?.models)) throw new Error('invalid_model_catalogue')
+      const list = mergeModels(data.models, [...(Array.isArray(data.catalogue) ? data.catalogue : []), ...fallbackModels])
+      setModels(list)
+      if (data.providers) setProviderStatus(data.providers)
+      const nextDefault = data.default_model || data.models.find((item: Model) => modelSelectable(item))?.id || ''
+      setDefaultModel(nextDefault)
+      setModel(current => nextChatModel(current, nextDefault, list))
+      if (chooseProvider && nextDefault) setModelProvider(providerForModel(nextDefault))
+      else if (chooseProvider && data.providers?.xai?.configured && !data.providers?.gemini?.configured) setModelProvider('xai')
+      else if (chooseProvider && data.providers?.openai?.configured && !data.providers?.gemini?.configured) setModelProvider('openai')
+    } catch {
+      if (epoch === sessionEpoch.current) {
+        setModelCatalogueError(true)
+        setModels(current => mergeModels([], [...current.map(item => item.available === true ? { ...item, available: false, verification_status: 'unverified', availability: 'catalogue_unavailable' } : item), ...fallbackModels]))
+        setModel('')
+        setDefaultModel('')
       }
-    } catch { /* The picker shows a clear offline state instead of inventing a model. */ }
-    finally { if (epoch === sessionEpoch.current) setModelLoading(false) }
+    } finally {
+      window.clearTimeout(timer)
+      if (epoch === sessionEpoch.current) setModelLoading(false)
+    }
   }, [])
 
   useEffect(() => {
@@ -450,7 +465,7 @@ function App() {
   }
 
   const chooseModel = (selected: Model) => {
-    if (selected.available === false || selected.pricing === 'paid_api' || selected.pricing === 'paid') return
+    if (!modelSelectable(selected)) return
     if (!selected.thinking_supported) setThinking(false)
     setModel(selected.id)
     setModelProvider(providerForModel(selected.id))
@@ -570,7 +585,7 @@ function App() {
   const send = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault()
     if (busy || (!prompt.trim() && !files.length)) return
-    if (!models.some(item => item.id === model && item.available !== false) && !artifactIntent(prompt)) {
+    if (!models.some(item => item.id === model && modelSelectable(item)) && !artifactIntent(prompt)) {
       setError('مدل انتخاب‌شده در حال حاضر در دسترس نیست.')
       return
     }
@@ -793,7 +808,7 @@ function App() {
  const providerModels=models.filter(m=>m.provider===modelProvider)
  const visibleModelGroups=modelGroups.filter(group=>group.id==='all'||providerModels.some(item=>item.group===group.id))
  const filteredModels=providerModels.filter(m=>modelGroup==='all'||m.group===modelGroup)
- const modelAvailable=models.some(item=>item.id===model&&item.available!==false)
+ const modelAvailable=models.some(item=>item.id===model&&modelSelectable(item))
  const thinkingAvailable=models.some(item=>item.id===model&&item.available!==false&&item.thinking_supported===true)
  const localArtifact=Boolean(artifactIntent(prompt))
  const historyMenuConversation=conversations.find(item=>item.id===historyMenu)
@@ -836,15 +851,16 @@ function App() {
     {error&&<div className="error-box">{error}</div>}
     {files.length>0&&<div className="file-queue">{files.map((f,i)=><div key={f.name+i}><FileText size={15}/> {f.name}<button aria-label={'حذف '+f.name} onClick={()=>setFiles(v=>v.filter((_,n)=>n!==i))}><X size={14}/></button></div>)}</div>}
     <div className="composer-tools"><div className="model-picker-wrap"><button className={'model-picker '+(modelOpen?'open':'')} aria-expanded={modelOpen} aria-haspopup="dialog" disabled={busy} onClick={()=>{if(!modelOpen){const active=models.find(m=>m.id===model);if(active?.provider==='openai'||active?.provider==='gemini'||active?.provider==='xai')setModelProvider(active.provider);setModelGroup('all')}setModelOpen(v=>!v)}}><span className="model-spark"><Sparkles size={15}/></span><span>مدل</span><b>{modelName(model,models)}</b><i aria-hidden="true"><ChevronDown size={15}/></i></button>{modelOpen&&<div ref={modelMenuRef} className="model-menu" role="dialog" aria-label="انتخاب مدل">
-      <div className="model-menu-title"><div><b>انتخاب مدل</b><small>فقط سطح رایگان یا دسترسی رایگان تأییدشده حساب</small></div><button aria-label="بستن انتخاب مدل" onClick={()=>setModelOpen(false)}><X size={18}/></button></div>
-      <div className="model-tabs model-provider-tabs"><button className={modelProvider==='gemini'?'active':''} onClick={()=>{setModelProvider('gemini');setModelGroup('all')}}><Sparkles size={14}/> Gemini</button><button className={modelProvider==='openai'?'active':''} onClick={()=>{setModelProvider('openai');setModelGroup('all')}}>OpenAI</button><button className={modelProvider==='xai'?'active':''} onClick={()=>{setModelProvider('xai');setModelGroup('all')}}>Grok / xAI</button></div><div className="model-tabs model-category-tabs">{visibleModelGroups.map(g=><button key={g.id} className={modelGroup===g.id?'active':''} onClick={()=>setModelGroup(g.id)}>{g.label}</button>)}</div>
-      {modelLoading&&<div className="model-empty"><b>در حال دریافت فهرست زنده…</b></div>}
-      {!modelLoading&&modelProvider==='gemini'&&providerStatus[modelProvider]?.configured===false&&<div className="model-empty"><b>کلید Gemini تنظیم نشده</b><span>گزینه‌های زیر سطح رایگان دارند، اما تا تأیید دسترسی در حساب قابل انتخاب نیستند.</span></div>}
-      {!modelLoading&&modelProvider==='gemini'&&providerStatus[modelProvider]?.configured===true&&!providerModels.some(m=>m.available!==false)&&<div className="model-empty"><b>فهرست زنده در دسترس نیست</b><span>کلید تنظیم شده، اما مدل قابل انتخابی از ارائه‌دهنده دریافت نشد.</span></div>}
-      {modelProvider==='openai'&&<div className="model-empty"><b>GPT-6 Luna فقط با دسترسی رایگان تأییدشده حساب</b><span>API رسمی Luna سطح رایگان عمومی ندارد؛ دسترسی رایگان ChatGPT یا Codex، اعتبار API نیست. بدون تأیید حساب، درخواست پولی ارسال نمی‌شود.</span><a href="https://developers.openai.com/api/docs/models/gpt-6-luna" target="_blank" rel="noopener noreferrer">منبع رسمی OpenAI <ArrowUpRight size={13}/></a></div>}
-      {modelProvider==='xai'&&<div className="model-empty"><b>{providerStatus.xai?.configured?'کلید xAI تنظیم شده است':'کلید xAI تنظیم نشده است'}</b><span>{providerStatus.xai?.configured&&providerStatus.xai.catalogue_models?'فهرست زنده دریافت شد؛ مدل‌های API پولی بدون تأیید رایگان بودن حساب قابل انتخاب نیستند.':'سطح رایگان عمومی برای API این مدل‌ها منتشر نشده؛ فهرست یا کلید به‌تنهایی رایگان بودن را ثابت نمی‌کند.'}</span></div>}
-      {filteredModels.length>0?filteredModels.map(m=><button key={m.id} className={'model-option '+(model===m.id?'chosen':'')+(m.available===false?' unavailable':'')} disabled={m.available===false} title={m.available===false?'دسترسی رایگان یا فهرست زنده تأیید نشده است.':undefined} onClick={()=>chooseModel(m)}><span className="model-option-title"><b>{m.name}</b>{model===m.id&&<i><Check size={15}/></i>}</span><small className="model-option-id">{m.id}</small><small className="model-verification">{m.availability==='catalogue_listed_paid'?'در فهرست API؛ قابل انتخاب نیست':m.available===false?'دسترسی تأیید نشده':m.verification_status==='verified'?'تست پاسخ موفق':'موجود در فهرست API'}</small><small className="model-pricing">{m.pricing==='account_entitlement'?'دسترسی رایگان حساب (تأیید مالک)':(m.pricing==='free'||m.pricing==='free_tier')&&m.pricing_verified===true?'سطح رایگان رسمی':m.pricing==='paid_api'?'API پولی؛ بدون تأیید رایگان':'قیمت و سهمیه تأیید نشده'}</small></button>):!modelLoading&&modelProvider==='gemini'&&providerModels.length===0?<div className="model-empty"><b>مدلی برای این ارائه‌دهنده دریافت نشد</b><span>وضعیت اتصال و کلید API را بررسی کن.</span></div>:null}
-      <div className="model-menu-note">سطح رایگان ممکن است محدود باشد؛ اگر حساب به پرداخت متصل باشد، هزینه ممکن است اعمال شود. تاریخچه همین گفتگو حفظ می‌شود. <a href={modelProvider==='openai'?'https://developers.openai.com/api/docs/pricing':modelProvider==='xai'?'https://docs.x.ai/developers/pricing':'https://ai.google.dev/gemini-api/docs/pricing'} target="_blank" rel="noopener noreferrer">قیمت‌گذاری رسمی <ArrowUpRight size={12}/></a></div>
+      <div className="model-menu-title"><div><b>انتخاب مدل</b><small>نمایش همه مدل‌ها؛ انتخاب فقط با دسترسی رایگان تأییدشده</small></div><button aria-label="بستن انتخاب مدل" onClick={()=>setModelOpen(false)}><X size={18}/></button></div>
+      <div className="model-tabs model-provider-tabs"><button className={modelProvider==='gemini'?'active':''} onClick={()=>{setModelProvider('gemini');setModelGroup('all')}}><Sparkles size={14}/> Gemini</button><button className={modelProvider==='openai'?'active':''} onClick={()=>{setModelProvider('openai');setModelGroup('all')}}>OpenAI / GPT</button><button className={modelProvider==='xai'?'active':''} onClick={()=>{setModelProvider('xai');setModelGroup('all')}}>Grok / xAI</button></div><div className="model-tabs model-category-tabs">{visibleModelGroups.map(g=><button key={g.id} className={modelGroup===g.id?'active':''} onClick={()=>setModelGroup(g.id)}>{g.label}</button>)}</div>
+      {modelLoading&&<div className="model-empty"><b>در حال دریافت فهرست زنده…</b><span>مدل‌های شناخته‌شده همچنان در پایین قابل مشاهده‌اند.</span></div>}
+      {!modelLoading&&modelCatalogueError&&<div className="model-empty"><b>فهرست زنده در دسترس نیست</b><span>مدل‌های شناخته‌شده نمایش داده می‌شوند؛ برای تأیید دسترسی دوباره تلاش کن.</span><button type="button" className="model-retry" onClick={()=>void loadModels()}><RefreshCw size={13}/> تلاش دوباره</button></div>}
+      {!modelLoading&&modelProvider==='gemini'&&providerStatus[modelProvider]?.configured===false&&<div className="model-empty"><b>کلید Gemini تنظیم نشده</b><span>مدل‌های زیر برای مشاهده هستند؛ تا تأیید فهرست زنده حساب قابل انتخاب نیستند.</span></div>}
+      {!modelLoading&&modelProvider==='gemini'&&providerStatus[modelProvider]?.configured===true&&!providerModels.some(modelSelectable)&&<div className="model-empty"><b>مدل قابل انتخابی در فهرست زنده نیست</b><span>کلید تنظیم شده؛ مدل‌های شناخته‌شده همچنان برای مشاهده نمایش داده می‌شوند.</span></div>}
+      {modelProvider==='openai'&&<div className="model-empty"><b>{providerStatus.openai?.configured===true?'کلید OpenAI تنظیم شده است':providerStatus.openai?.configured===false?'کلید OpenAI تنظیم نشده است':'مدل‌های OpenAI / GPT'}</b><span>{providerStatus.openai?.configured&&providerStatus.openai.catalogue_models?'فهرست زنده دریافت شد؛ مدل‌های پولی بدون تأیید دسترسی رایگان حساب قابل انتخاب نیستند.':'مدل‌های GPT در این بخش نمایش داده می‌شوند؛ دسترسی ChatGPT یا Codex به‌تنهایی اعتبار API نیست.'}</span><a href="https://developers.openai.com/api/docs/models" target="_blank" rel="noopener noreferrer">منبع رسمی OpenAI <ArrowUpRight size={13}/></a></div>}
+      {modelProvider==='xai'&&<div className="model-empty"><b>{providerStatus.xai?.configured===true?'کلید xAI تنظیم شده است':providerStatus.xai?.configured===false?'کلید xAI تنظیم نشده است':'مدل‌های Grok / xAI'}</b><span>{providerStatus.xai?.configured&&providerStatus.xai.catalogue_models?'فهرست زنده دریافت شد؛ مدل‌های پولی بدون تأیید دسترسی رایگان حساب قابل انتخاب نیستند.':'مدل‌های Grok در این بخش نمایش داده می‌شوند؛ فهرست یا کلید به‌تنهایی رایگان بودن را ثابت نمی‌کند.'}</span></div>}
+      {filteredModels.length>0?filteredModels.map(m=><button key={m.id} className={'model-option '+(model===m.id?'chosen':'')+(!modelSelectable(m)?' unavailable':'')} disabled={!modelSelectable(m)} title={!modelSelectable(m)?m.pricing==='paid_api'?'نمایش اطلاعاتی؛ API پولی بدون تأیید دسترسی رایگان حساب.':'دسترسی رایگان یا فهرست زنده تأیید نشده است.':undefined} onClick={()=>chooseModel(m)}><span className="model-option-title"><b>{m.name}</b>{model===m.id&&<i><Check size={15}/></i>}</span><small className="model-option-id">{m.id}</small><small className="model-verification">{modelVerificationLabel(m)}</small><small className="model-pricing">{m.pricing==='account_entitlement'?'دسترسی رایگان حساب (تأیید مالک)':(m.pricing==='free'||m.pricing==='free_tier')&&m.pricing_verified===true?'سطح رایگان رسمی':m.pricing==='paid_api'?'API پولی؛ بدون تأیید رایگان':'قیمت و سهمیه تأیید نشده'}</small></button>):!modelLoading&&providerModels.length===0?<div className="model-empty"><b>مدلی برای این ارائه‌دهنده دریافت نشد</b><span>وضعیت اتصال و کلید API را بررسی کن.</span></div>:null}
+      <div className="model-menu-note">مدل‌های پولی فقط برای مشاهده هستند؛ بدون تأیید دسترسی رایگان حساب، درخواست پولی ارسال نمی‌شود. تاریخچه همین گفتگو حفظ می‌شود. <a href={modelProvider==='openai'?'https://developers.openai.com/api/docs/pricing':modelProvider==='xai'?'https://docs.x.ai/developers/pricing':'https://ai.google.dev/gemini-api/docs/pricing'} target="_blank" rel="noopener noreferrer">قیمت‌گذاری رسمی <ArrowUpRight size={12}/></a></div>
      </div>}</div><div className="composer-options"><button type="button" className={'web-toggle '+webSearch} aria-pressed={webSearch==='on'} title="خودکار: برای اخبار و پرسش‌های تازه؛ روشن: جست‌وجوی اجباری؛ خاموش: بدون جست‌وجو" onClick={()=>setWebSearch(value=>value==='auto'?'on':value==='on'?'off':'auto')}><span><Globe2 size={15}/></span>{webSearch==='on'?'وب روشن':webSearch==='off'?'وب خاموش':'وب: خودکار'}</button><button type="button" className={'think-toggle '+(thinking?'active':'')} aria-pressed={thinking} aria-label="حالت Think" title={thinkingAvailable?'Think: بررسی عمیق‌تر و استدلال قابل بررسی؛ فکر خصوصی نمایش داده نمی‌شود.':'این مدل از حالت Think پشتیبانی نمی‌کند.'} disabled={busy||!thinkingAvailable} onClick={()=>setThinking(value=>!value)}><BrainCircuit size={16}/><span>Think</span>{thinking&&<i/>}</button><span className="model-hint">{modelAvailable?'حافظه فقط همین گفتگو':model?'مدل انتخاب‌شده در دسترس نیست':'ساخت PDF و تصویر ساده محلی فعال است'}</span></div></div>
     {detectedUrl&&<div className="link-analysis-action"><span><Link2 size={15}/> لینک سایت شناسایی شد</span><button type="button" onClick={()=>void analyzeLink()} disabled={aiReviewBusy||busy}><Sparkles size={15}/>{aiReviewBusy?'در حال بررسی و تحلیل...':'تحلیل کامل سایت'}</button></div>}{aiReviewBusy&&auditProgress&&<div className="audit-progress audit-progress-compact" role="status" aria-live="polite"><div className="audit-progress-heading"><span>{auditProgress.message}</span><b>{auditProgress.percent}%</b></div><div className="audit-progress-track" dir="ltr"><i style={{width:`${auditProgress.percent}%`}}/></div><div className="audit-progress-meta"><span>{auditProgress.pages_completed!==undefined?`${auditProgress.pages_completed} صفحه بررسی‌شده`: 'در حال آماده‌سازی'}</span><span>{auditProgress.pages_total?`هدف: ${auditProgress.pages_total} صفحه`: 'تحلیل تجاری و جمع‌بندی'}</span></div>{auditProgress.current_url&&<small className="audit-progress-url" dir="ltr">{auditProgress.current_url}</small>}</div>}<form className="composer" onSubmit={send}><input ref={fileRef} type="file" multiple accept="image/png,image/jpeg,image/webp,application/pdf,.docx,.xlsx,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py,.sql" hidden onChange={addFiles}/><button type="button" className="attach-button" aria-label="افزودن فایل" title="افزودن فایل" onClick={()=>fileRef.current?.click()}><Paperclip size={20}/></button><textarea dir="auto" value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void send()}}} placeholder="پیام خود را بنویسید یا فایل و تصویر پیوست کنید..." rows={1}/><button className="send-button" type="submit" aria-label="ارسال پیام" title="ارسال پیام" disabled={busy||(!modelAvailable&&!localArtifact)||(!prompt.trim()&&!files.length)}><Send size={20} aria-hidden="true"/></button></form>
     <div className="composer-foot"><span>Enter برای ارسال · Shift + Enter برای خط جدید</span><span>پاسخ‌های هوش مصنوعی را در موارد مهم بررسی کن.</span></div>

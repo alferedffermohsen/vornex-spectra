@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { artifactIntent, formatMessageTime, mergeModels, modelName, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
+import { artifactIntent, fallbackModels, formatMessageTime, mergeModels, modelName, modelSelectable, modelVerificationLabel, nextChatModel, parseSseFrame, providerForModel, safeSourceUrl, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
 
 const model = (id, provider, available = true) => ({ id, name: id.toUpperCase(), provider, available, group: 'general' });
 
@@ -19,11 +19,14 @@ test('curated unavailable models never override a live entry', () => {
   assert.equal(merged[1].available, false);
 });
 
-test('paid models are hidden and never selected as a fallback', () => {
+test('paid models stay visible but are disabled and never selected as a fallback', () => {
   const paid = { ...model('gpt-6-luna', 'openai'), pricing: 'paid_api' };
   const free = { ...model('gemini-4-hydrogen', 'gemini'), pricing: 'free_tier', pricing_verified: true };
-  assert.deepEqual(mergeModels([paid, free], []), [free]);
-  assert.equal(nextChatModel(paid.id, paid.id, [paid, free]), free.id);
+  const merged = mergeModels([paid, free], []);
+  assert.deepEqual(merged.map(item => item.id), [free.id, paid.id]);
+  assert.equal(merged[1].available, false);
+  assert.equal(modelSelectable(merged[1]), false);
+  assert.equal(nextChatModel(paid.id, paid.id, merged), free.id);
 });
 
 test('source evidence labels distinguish page text from a search snippet', () => {
@@ -70,7 +73,25 @@ test('Grok is identified and paid curated entries remain informational only', ()
   const curated = { ...model('grok-4.7', 'xai', false), pricing: 'paid_api', catalogue_source: 'curated_candidate' };
   assert.deepEqual(mergeModels([], [curated]), [curated]);
   assert.equal(nextChatModel(curated.id, curated.id, [curated]), '');
-  assert.deepEqual(mergeModels([{ ...curated, available: true }], []), []);
+  assert.deepEqual(mergeModels([{ ...curated, available: true }], []), [{ ...curated, available: false, availability: 'catalogue_listed_paid', verification_status: 'catalogue_listed' }]);
+});
+
+test('fallback catalogue keeps all three providers visible even without a live response', () => {
+  assert.deepEqual(new Set(fallbackModels.map(item => item.provider)), new Set(['gemini', 'openai', 'xai']));
+  assert.ok(fallbackModels.filter(item => item.provider === 'openai').length >= 3);
+  assert.ok(fallbackModels.filter(item => item.provider === 'xai').length >= 3);
+  assert.ok(fallbackModels.every(item => item.available === false));
+  assert.equal(nextChatModel('', '', fallbackModels), '');
+});
+
+test('live paid and unknown provider models remain visible without becoming selectable', () => {
+  const dynamic = { ...model('gpt-6-astra', 'openai'), pricing: 'paid_api', catalogue_source: 'live_api' };
+  const xai = { ...model('grok-3', 'xai'), pricing: 'paid_api', catalogue_source: 'live_api' };
+  const merged = mergeModels([dynamic, xai], []);
+  assert.equal(merged.length, 2);
+  assert.ok(merged.every(item => item.available === false));
+  assert.equal(modelVerificationLabel(merged[0]), 'در فهرست API؛ قابل انتخاب نیست');
+  assert.equal(modelVerificationLabel(fallbackModels.find(item => item.id === 'gpt-6-luna')), 'مدل شناخته‌شده؛ دسترسی تأیید نشده');
 });
 
 test('account-verified models are selectable without relabeling the public API as free', () => {

@@ -9,7 +9,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import FileResponse, JsonResponse, StreamingHttpResponse
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from .artifacts import artifact_intent, create_artifact, image_capability
-from .catalogue import candidate_models, model_allowed, model_metadata, provider_for_model, thinking_supported
+from .catalogue import CANDIDATES, candidate_models, group_for, model_allowed, model_metadata, provider_for_model, thinking_supported
 from .context import build_prompt, conversation_context, live_clock, message_record
 from .exceptions import AIError, ProviderNotConfigured, ProviderUnavailableError
 from .files import prepare_upload
@@ -304,23 +304,33 @@ def ai_models(request):
     live = router.all_models()
     models = _selectable_models(router, live)
     default = _default_model(router, models)
-    providers = {
-        name: {"configured": bool((provider := router._provider(name)) and provider.is_configured()),
-               "selectable_models": sum(1 for item in models if item.get("provider") == name),
-               "catalogue_models": sum(1 for item in live if isinstance(item, dict) and item.get("provider") == name)}
-        for name in router.registry
-    }
-    live_ids = {item["id"] for item in models}
-    live_paid = {item["id"] for item in live if isinstance(item, dict) and item.get("id") and item["id"] not in live_ids}
-    catalogue = [dict(item, availability="catalogue_listed_paid", verification_status="catalogue_listed")
-                 if item["id"] in live_paid and item.get("pricing") == "paid_api" else item
-                 for name, state in providers.items() for item in candidate_models(name, state["configured"])
-                 if item["id"] not in live_ids]
+    provider_names = dict.fromkeys((*CANDIDATES, *router.registry))
+    providers = {}
+    for name in provider_names:
+        provider = router._provider(name) if name in router.registry else None
+        configured = bool(provider and provider.is_configured())
+        live_count = sum(1 for item in live if isinstance(item, dict) and (item.get("provider") or provider_for_model(item.get("id"))) == name)
+        providers[name] = {"configured": configured, "selectable_models": sum(1 for item in models if item.get("provider") == name),
+                           "catalogue_models": live_count, "catalogue_status": "available" if live_count else "unavailable" if configured else "not_configured"}
+    selectable_ids = {item["id"] for item in models}
+    catalogue = {item["id"]: item for name, state in providers.items() for item in candidate_models(name, state["configured"])
+                 if item["id"] not in selectable_ids}
+    for item in live:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"] or item.get("available", True) is False or item["id"] in selectable_ids:
+            continue
+        model_id = item["id"]
+        provider = item.get("provider") or provider_for_model(model_id)
+        if provider not in providers:
+            continue
+        metadata = {**model_metadata(provider, model_id, group=group_for(provider, model_id)), **item}
+        availability = "catalogue_listed_paid" if metadata.get("pricing") in {"paid_api", "paid"} else "catalogue_listed_unverified"
+        catalogue[model_id] = {**catalogue.get(model_id, {}), **metadata, "available": False,
+                               "catalogue_source": "live_api", "verification_status": "catalogue_listed", "availability": availability}
     return JsonResponse({
         "default_model": default,
         "models": models,
-        "catalogue": catalogue,
-        "catalog_status": "api_key_catalogue" if models else ("catalogue_unavailable" if any(p["configured"] for p in providers.values()) else "no_configured_models"),
+        "catalogue": list(catalogue.values()),
+        "catalog_status": "api_key_catalogue" if models else ("catalogue_listed_no_selectable" if live else "catalogue_unavailable" if any(p["configured"] for p in providers.values()) else "no_configured_models"),
         "providers": providers,
         "capabilities": {"chat": {"available": bool(models)}, "search": search_capability(),
                          "thinking": {"available": any(item.get("thinking_supported") for item in models)}, **_capabilities()},

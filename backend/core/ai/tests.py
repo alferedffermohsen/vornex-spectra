@@ -89,7 +89,7 @@ class AIModelCatalogTests(TestCase):
         self.assertTrue(data["capabilities"]["chat"]["available"])
 
     @patch("core.ai.views.AIRouter")
-    def test_paid_and_unverified_pricing_models_are_not_exposed(self, router_cls):
+    def test_paid_and_unverified_pricing_models_are_visible_but_never_selectable(self, router_cls):
         class Provider:
             model = "gemini-3.8-flash"
             def is_configured(self): return True
@@ -107,8 +107,14 @@ class AIModelCatalogTests(TestCase):
         self.assertEqual(data["models"][0]["pricing"], "free_tier")
         self.assertTrue(data["models"][0]["pricing_verified"])
         self.assertTrue(data["models"][0]["thinking_supported"])
-        self.assertNotIn("gpt-6-luna", [item["id"] for item in data["catalogue"]])
-        self.assertNotIn("gemini-3.1-pro-preview", [item["id"] for item in data["catalogue"]])
+        catalogue = {item["id"]: item for item in data["catalogue"]}
+        self.assertEqual(catalogue["gpt-6-luna"]["availability"], "catalogue_listed_paid")
+        self.assertEqual(catalogue["gpt-6-luna"]["catalogue_source"], "live_api")
+        self.assertFalse(catalogue["gpt-6-luna"]["available"])
+        self.assertEqual(catalogue["gemini-3.1-pro-preview"]["pricing"], "paid_api")
+        self.assertFalse(catalogue["gemini-3.1-pro-preview"]["available"])
+        self.assertEqual(catalogue["gemini-3.7-flash"]["availability"], "catalogue_listed_unverified")
+        self.assertFalse(catalogue["gemini-3.7-flash"]["available"])
         self.assertTrue(data["capabilities"]["thinking"]["available"])
 
     @patch("core.ai.views.AIRouter")
@@ -131,6 +137,9 @@ class AIModelCatalogTests(TestCase):
         self.assertTrue(data["catalogue"])
         self.assertTrue(all(item["available"] is False for item in data["catalogue"]))
         self.assertTrue(all(item["verification_status"] == "unverified" for item in data["catalogue"]))
+        self.assertTrue({"gemini", "openai", "xai"}.issubset(data["providers"]))
+        self.assertTrue(any(item["provider"] == "openai" for item in data["catalogue"]))
+        self.assertTrue(any(item["provider"] == "xai" for item in data["catalogue"]))
 
 
 class GeminiVerifiedModelCatalogTests(SimpleTestCase):
@@ -232,15 +241,16 @@ class OpenAIProviderTests(SimpleTestCase):
             "data": [
                 {"id": "gpt-4o-mini"}, {"id": "gpt-6-luna"}, {"id": "gpt-6-astra"},
                 {"id": "gpt-5.4-codex"}, {"id": "text-embedding-3-large"}, {"id": "gpt-4.1"},
+                {"id": "gpt-5.4-2026-01-01"},
             ]
         }).encode())
         models = OpenAIProvider().list_models()
         ids = [item["id"] for item in models]
-        self.assertEqual(ids, ["gpt-6-luna", "gpt-6-astra"])
+        self.assertEqual(ids, ["gpt-6-luna", "gpt-6-astra", "gpt-5.4-2026-01-01", "gpt-4.1", "gpt-4o-mini"])
         self.assertEqual(models[0]["verification_status"], "catalogue_listed")
         self.assertEqual(models[0]["pricing"], "paid_api")
         self.assertIn("gpt-6-astra", ids)
-        self.assertNotIn("gpt-4o-mini", ids)
+        self.assertIn("gpt-4o-mini", ids)
         self.assertNotIn("gpt-5.4-codex", ids)
         self.assertNotIn("text-embedding-3-large", ids)
         self.assertEqual(models[0]["group"], "recommended")

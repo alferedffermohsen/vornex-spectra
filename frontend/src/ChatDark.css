@@ -59,11 +59,14 @@
 .app-shell .send-button:hover:not(:disabled) { background:#93c5fd!important; box-shadow:0 4px 16px #60a5fa55!important; }
 .app-shell .model-menu { border-color:#3b5275!important; background:#101a2b!important; box-shadow:0 18px 55px #000c!important; }
 .app-shell .model-tabs { border-color:#2d405d; background:#0b1422; }
+.app-shell .model-provider-tabs { position:sticky; top:0; z-index:2; }
 .app-shell .model-tabs button.active { background:#244b7d!important; color:#eff6ff!important; box-shadow:inset 0 0 0 1px #60a5fa!important; }
 .app-shell .model-option:hover:not(:disabled),.app-shell .model-option.chosen { background:#1b2d49!important; border-color:#426a9f!important; }
-.app-shell .model-option.unavailable { opacity:.72; }
+.app-shell .model-option-id { overflow-wrap:anywhere; }
+.app-shell .model-option.unavailable { opacity:.9; }
 .app-shell .model-option.unavailable .model-pricing { color:#f3bd80!important; }
 .app-shell .model-option.unavailable .model-verification { color:#9eacc2!important; }
+.app-shell .model-empty .model-retry { width:auto; margin-top:5px; padding:4px 7px; border:1px solid #426a9f; background:#1b2d49; color:#dbeafe; font-size:10px; }
 .app-shell .message-artifact { display:flex; align-items:center; gap:10px; margin-top:10px; padding:10px 12px; border:1px solid #3b5b83; border-radius:10px; background:#14253d; }
 .app-shell .message-artifact .artifact-icon { display:grid; place-items:center; width:34px; height:34px; border:1px solid #527eb4; border-radius:8px; color:#93c5fd; background:#1e3a64; }
 .app-shell .message-artifact>div { display:grid; gap:3px; min-width:0; }

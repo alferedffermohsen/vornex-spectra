@@ -89,15 +89,27 @@ class FileReadingTests(SimpleTestCase):
 class ProviderCapabilityTests(SimpleTestCase):
     @patch.dict("os.environ", {"XAI_API_KEY": "test", "AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": ""})
     @patch("core.ai.providers.xai.XAIProvider._request")
-    def test_xai_catalogue_lists_only_strong_models_and_never_assumes_free(self, request):
+    def test_xai_catalogue_lists_chat_models_and_never_assumes_free(self, request):
         request.return_value.__enter__.return_value = io.BytesIO(json.dumps({"data": [
-            {"id": "grok-4.3"}, {"id": "grok-4.7"}, {"id": "grok-4.6"}, {"id": "grok-3"}, {"id": "grok-imagine-image"},
+            {"id": "grok-4.3"}, {"id": "grok-4.7"}, {"id": "grok-4.6"}, {"id": "grok-4.5"}, {"id": "grok-3"}, {"id": "grok-imagine-image"},
         ]}).encode())
         models = XAIProvider().list_models()
-        self.assertEqual([item["id"] for item in models], ["grok-4.7", "grok-4.6", "grok-4.3"])
-        self.assertTrue(all(item["pricing"] == "paid_api" and item["thinking_supported"] for item in models))
+        self.assertEqual([item["id"] for item in models], ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3", "grok-3"])
+        self.assertTrue(all(item["pricing"] == "paid_api" for item in models))
+        self.assertTrue(models[0]["thinking_supported"])
+        self.assertFalse(models[-1]["thinking_supported"])
         self.assertTrue(all(not model_allowed(item) for item in models))
         self.assertTrue(all(not item["available"] for item in candidate_models("xai", True)))
+
+    @patch.dict("os.environ", {"AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": ""})
+    def test_known_models_are_visible_for_every_provider_without_entitlement(self):
+        for provider in ("gemini", "openai", "xai"):
+            candidates = candidate_models(provider, False)
+            self.assertTrue(candidates)
+            self.assertTrue(all(item["provider"] == provider and item["available"] is False for item in candidates))
+        self.assertIn("gpt-6.1-terra", [item["id"] for item in candidate_models("openai")])
+        self.assertIn("grok-4.5", [item["id"] for item in candidate_models("xai")])
+        self.assertIn("gemini-4-carbon", [item["id"] for item in candidate_models("gemini")])
 
     @patch.dict("os.environ", {"AI_VERIFIED_FREE_MODEL_ENTITLEMENTS": "openai:gpt-6-luna,xai:grok-4.7", "AI_FREE_ENTITLEMENT_EXPIRES_AT": "2999-01-01T00:00:00Z"})
     def test_explicit_account_entitlement_is_distinct_from_public_free_tier(self):

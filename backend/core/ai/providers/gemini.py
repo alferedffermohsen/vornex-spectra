@@ -37,7 +37,8 @@ class GeminiProvider(AIProvider):
             return []
         try:
             candidates = []
-            for item in self._client.models.list():
+            catalogue_timeout = min(int(os.getenv("GEMINI_HTTP_TIMEOUT_MS", "90000")), 8000)
+            for item in self._client.models.list(config=types.ListModelsConfig(http_options=types.HttpOptions(timeout=catalogue_timeout))):
                 model_id = str(getattr(item, "name", "") or "").removeprefix("models/")
                 actions = (getattr(item, "supported_actions", None)
                            or getattr(item, "supported_generation_methods", None) or [])
