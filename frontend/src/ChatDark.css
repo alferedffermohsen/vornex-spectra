@@ -1,0 +1,78 @@
+/* Darker, quieter chat workspace. Blue is reserved for enabled controls. */
+:root { --chat-bg:#080b11; --chat-surface:#101722; --chat-line:#253044; --chat-blue:#60a5fa; }
+.app-shell { background:radial-gradient(ellipse at 52% -28%,#1b2a432b 0,transparent 53%),var(--chat-bg)!important; }
+.app-shell .sidebar { background:linear-gradient(175deg,#0e141e,#0a0f17 75%)!important; border-left-color:#202b3c!important; box-shadow:8px 0 28px #0004!important; }
+.app-shell .main-panel>.topbar { background:#0b1018ed!important; border-bottom-color:#202b3c!important; box-shadow:none!important; }
+.app-shell .chat-scroll { scrollbar-color:#334155 transparent; }
+.app-shell .welcome { width:min(800px,calc(100% - 72px)); max-width:800px; padding:30px 0 14px; }
+.app-shell .welcome .eyebrow { color:#8da0ba!important; letter-spacing:1.55px; }
+.app-shell .welcome .eyebrow span { background:#526681!important; }
+.app-shell .welcome-orb { width:76px; height:76px; margin:10px auto 5px; }
+.app-shell .welcome-orb>span { width:49px; height:49px; border-radius:15px; background:linear-gradient(145deg,#24466d,#14243a 72%); border-color:#5786b8; box-shadow:0 0 24px #3b82f62e,inset 0 1px #c6e5ff44; color:#dbeafe; }
+.app-shell .welcome-orb>span svg { width:26px; height:26px; }
+.app-shell .welcome-orb>i { width:71px; height:71px; border-color:#4776a844; }
+.app-shell .welcome-orb>i:nth-child(2) { width:58px; height:73px; border-color:#3b82f644; }
+.app-shell .welcome-orb>i:nth-child(3) { width:75px; height:55px; border-color:#6b93c044; }
+.app-shell .welcome-orb:after { width:4px; height:4px; right:4px; top:13px; background:#60a5fa; box-shadow:0 0 8px #60a5fa; }
+.app-shell .welcome h1 { color:#edf3fc!important; font-size:clamp(29px,3.5vw,42px); text-shadow:none!important; margin:7px 0 8px; }
+.app-shell .welcome h1 em { color:#8cbcff!important; background:none; -webkit-text-fill-color:#8cbcff!important; }
+.app-shell .welcome-description { max-width:620px; color:#9aaac2; font-size:13px; line-height:1.85; }
+.app-shell .welcome-url-tool { max-width:800px; margin:20px auto 13px; padding:13px 15px; border-color:#2b3b53!important; background:#101925!important; box-shadow:0 8px 24px #0003!important; }
+.app-shell .welcome-url-copy b { color:#e1ebfa; }
+.app-shell .welcome-url-copy b svg { color:#85b8fa; }
+.app-shell .welcome-url-copy span { color:#8fa2bd; }
+.app-shell .welcome-url-input input { background:#0b121d!important; border-color:#2e405b!important; }
+.app-shell .welcome-url-input input:focus { border-color:#60a5fa!important; outline-color:#60a5fa; }
+.app-shell .welcome-url-input button { border-color:#3b70ae; background:#244a78; color:#edf6ff; }
+.app-shell .welcome-url-input button:hover:not(:disabled) { background:#2e609b; }
+.app-shell .capabilities { margin:10px 0 14px; color:#899bb5; }
+.app-shell .capabilities span svg { color:#83aee8; }
+.app-shell .capabilities i { background:#54749d!important; box-shadow:none!important; }
+.app-shell .starter-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }
+.app-shell .starter-grid button { min-height:64px; padding:11px 12px; border-color:#253348!important; background:#101925!important; box-shadow:none!important; }
+.app-shell .starter-grid button:hover { background:#16243a!important; border-color:#426897!important; transform:translateY(-1px)!important; }
+.app-shell .starter-grid .starter-search { grid-column:auto; min-height:64px; }
+.app-shell .starter-icon { width:31px; height:31px; border-color:#35516f!important; background:#182b43!important; color:#91c0fb!important; }
+.app-shell .starter-copy b { color:#e5edf9!important; font-size:12px; }
+.app-shell .starter-copy small { color:#8fa3c0!important; font-size:10px; }
+.app-shell .starter-grid button>i { color:#7da8e3!important; }
+.app-shell .welcome-secondary-actions { display:flex; justify-content:center; flex-wrap:wrap; gap:7px 15px; margin-top:10px; }
+.app-shell .welcome-secondary { display:inline-flex; align-items:center; gap:5px; padding:3px 2px; border:0; background:transparent; color:#8ea7ca; font-size:10px; cursor:pointer; }
+.app-shell .welcome-secondary:hover { color:#bfdbfe; }
+.app-shell .composer-area { width:min(800px,calc(100% - 72px)); max-width:800px; background:linear-gradient(180deg,transparent,#080b11 24%); }
+.app-shell .composer { border-color:#33435e!important; background:#101827!important; box-shadow:0 8px 24px #0004!important; }
+.app-shell .composer:focus-within { border-color:#60a5fa!important; box-shadow:0 0 0 2px #60a5fa22!important; }
+.app-shell .model-picker { border-color:#2d3d57!important; background:#121d2d!important; color:#b8cbe8!important; }
+.app-shell .model-picker b,.app-shell .model-picker i,.app-shell .model-spark { color:#9fc7fb; }
+.app-shell .model-picker:hover,.app-shell .model-picker.open { background:#1b2c46!important; border-color:#4d79b2!important; }
+.app-shell .web-toggle,.app-shell .think-toggle { border:1px solid #344155; background:transparent; color:#a8b6ca; box-shadow:none; }
+.app-shell .web-toggle span,.app-shell .think-toggle>svg { color:#94a3b8; }
+.app-shell .web-toggle:hover:not(:disabled),.app-shell .think-toggle:hover:not(:disabled) { background:#17243a; border-color:#506b92; color:#dbeafe; }
+.app-shell .web-toggle.on,.app-shell .think-toggle.active,.app-shell .web-toggle.on:hover:not(:disabled),.app-shell .think-toggle.active:hover:not(:disabled) { background:#1e3a64; border-color:#60a5fa; color:#eff6ff; box-shadow:inset 0 0 0 1px #60a5fa33; }
+.app-shell .web-toggle.on span,.app-shell .think-toggle.active>svg { color:#bfdbfe; }
+.app-shell .web-toggle.off { opacity:1; background:transparent; border-color:#344155; color:#7f8da4; }
+.app-shell .think-toggle:disabled { opacity:.5; border-color:#2b3648; color:#8390a6; background:transparent; }
+.app-shell .think-toggle i { background:#93c5fd; box-shadow:0 0 6px #60a5fa; }
+.app-shell .model-hint { color:#8496b0; }
+.app-shell .attach-button { background:#1b2b42!important; color:#9fc7fb!important; }
+.app-shell .send-button { background:#60a5fa!important; color:#0b1728!important; box-shadow:0 3px 12px #3b82f633!important; }
+.app-shell .send-button:hover:not(:disabled) { background:#93c5fd!important; box-shadow:0 4px 16px #60a5fa55!important; }
+.app-shell .model-menu { border-color:#3b5275!important; background:#101a2b!important; box-shadow:0 18px 55px #000c!important; }
+.app-shell .model-tabs { border-color:#2d405d; background:#0b1422; }
+.app-shell .model-tabs button.active { background:#244b7d!important; color:#eff6ff!important; box-shadow:inset 0 0 0 1px #60a5fa!important; }
+.app-shell .model-option:hover:not(:disabled),.app-shell .model-option.chosen { background:#1b2d49!important; border-color:#426a9f!important; }
+.app-shell .model-option.unavailable { opacity:.72; }
+.app-shell .model-option.unavailable .model-pricing { color:#f3bd80!important; }
+.app-shell .model-option.unavailable .model-verification { color:#9eacc2!important; }
+.app-shell .message-artifact { display:flex; align-items:center; gap:10px; margin-top:10px; padding:10px 12px; border:1px solid #3b5b83; border-radius:10px; background:#14253d; }
+.app-shell .message-artifact .artifact-icon { display:grid; place-items:center; width:34px; height:34px; border:1px solid #527eb4; border-radius:8px; color:#93c5fd; background:#1e3a64; }
+.app-shell .message-artifact>div { display:grid; gap:3px; min-width:0; }
+.app-shell .message-artifact b { color:#e2e8f0; font-size:12px; overflow-wrap:anywhere; }
+.app-shell .message-artifact small { color:#8fa9ce; font-size:10px; }
+.app-shell .message-artifact button { display:flex; align-items:center; gap:5px; margin-inline-start:auto; padding:6px 8px; border:1px solid #527eb4; border-radius:7px; background:#244b7d; color:#eff6ff; font-size:10px; cursor:pointer; }
+.app-shell .message-artifact button:hover { background:#2e609b; }
+.app-shell button.message-file { cursor:pointer; text-align:right; }
+.app-shell button.message-file:hover { border-color:#60a5fa; color:#eff6ff; }
+@media(max-width:900px){.app-shell .welcome,.app-shell .composer-area{width:calc(100% - 42px)} }
+@media(max-width:760px){.app-shell .welcome,.app-shell .composer-area{width:calc(100% - 28px)}.app-shell .welcome{padding-top:19px}.app-shell .welcome h1{font-size:31px}.app-shell .welcome-description{font-size:12px}.app-shell .starter-grid button,.app-shell .starter-grid .starter-search{min-height:61px}.app-shell .welcome-secondary-actions{gap:6px 10px}.app-shell .welcome-secondary{font-size:9px} }
+@media(max-width:420px){.app-shell .welcome h1{font-size:26px}.app-shell .welcome-description{font-size:11px}.app-shell .starter-grid{grid-template-columns:1fr}.app-shell .starter-grid button,.app-shell .starter-grid .starter-search{min-height:55px}.app-shell .welcome-url-tool{margin-top:15px}.app-shell .message-artifact{padding:8px;gap:7px} }

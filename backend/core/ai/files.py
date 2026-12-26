@@ -2,6 +2,8 @@ from pathlib import Path
 import io
 import zipfile
 
+from PIL import Image, UnidentifiedImageError
+
 from .types import Attachment
 
 MAX_FILE_BYTES = 12 * 1024 * 1024
@@ -14,20 +16,32 @@ MAX_XLSX_SHEETS = 20
 MAX_XLSX_ROWS = 10000
 MAX_XLSX_COLUMNS = 100
 MAX_XLSX_CELLS = 100000
+MAX_PDF_PAGES = 100
+MAX_PDF_PREVIEWS = 3
+MAX_IMAGE_PIXELS = 40_000_000
 
 ALLOWED_IMAGES = {"image/jpeg", "image/png", "image/webp"}
-TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".log"}
+TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".log", ".yaml", ".yml", ".xml", ".html", ".css", ".js", ".ts", ".py", ".sql"}
+EXTENSION_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".pdf": "application/pdf"}
 
 
 def _validate_binary_signature(name, mime, data):
     signatures = {
-        "image/jpeg": data.startswith(b"\\xff\\xd8\\xff"),
-        "image/png": data.startswith(b"\\x89PNG\\r\\n\\x1a\\n"),
+        "image/jpeg": data.startswith(b"\xff\xd8\xff"),
+        "image/png": data.startswith(b"\x89PNG\r\n\x1a\n"),
         "image/webp": len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP",
         "application/pdf": data.startswith(b"%PDF-"),
     }
     if mime in signatures and not signatures[mime]:
         raise ValueError(f"{name}: file content does not match its declared type.")
+    if mime in ALLOWED_IMAGES:
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                if image.width * image.height > MAX_IMAGE_PIXELS:
+                    raise ValueError(f"{name}: image dimensions exceed the 40 megapixel limit.")
+                image.verify()
+        except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+            raise ValueError(f"{name}: image data is corrupt or incomplete.") from exc
 
 
 def _inspect_ooxml_archive(name, data, required_member):
@@ -82,8 +96,21 @@ def _extract_docx(name, data):
 
     _inspect_ooxml_archive(name, data, "word/document.xml")
     try:
+        from docx.oxml.ns import qn
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
         document = Document(io.BytesIO(data))
-        text = "\\n".join(p.text for p in document.paragraphs if p.text.strip())
+        sections = []
+        for child in document.element.body.iterchildren():
+            if child.tag == qn("w:p"):
+                paragraph = Paragraph(child, document)
+                if paragraph.text.strip():
+                    sections.append(paragraph.text)
+            elif child.tag == qn("w:tbl"):
+                table = Table(child, document)
+                for row in table.rows:
+                    sections.append("\t".join(cell.text for cell in row.cells))
+        text = "\n".join(sections)
     except Exception as exc:
         raise ValueError(f"{name}: could not safely read this DOCX document.") from exc
     if len(text.encode("utf-8")) > MAX_EXTRACTED_TEXT_BYTES:
@@ -113,13 +140,13 @@ def _extract_xlsx(name, data):
                 raise ValueError(f"{name}: workbook contains too many cells to extract safely.")
             lines = []
             for row in sheet.iter_rows(values_only=True, max_row=rows, max_col=columns):
-                line = "\\t".join("" if value is None else str(value) for value in row)
+                line = "\t".join("" if value is None else str(value) for value in row)
                 total_text_bytes += len(line.encode("utf-8")) + 1
                 if total_text_bytes > MAX_EXTRACTED_TEXT_BYTES:
                     raise ValueError(f"{name}: extracted workbook text exceeds the 2 MB limit.")
                 lines.append(line)
-            sections.append(f"[Sheet: {sheet.title}]\\n" + "\\n".join(lines))
-        return "\\n".join(sections)
+            sections.append(f"[Sheet: {sheet.title}]\n" + "\n".join(lines))
+        return "\n".join(sections)
     except ValueError:
         raise
     except Exception as exc:
@@ -127,6 +154,73 @@ def _extract_xlsx(name, data):
     finally:
         if book is not None:
             book.close()
+
+
+def _extract_pdf(name, data):
+    import pymupdf as fitz
+
+    try:
+        with fitz.open(stream=data, filetype="pdf") as document:
+            if document.is_encrypted:
+                raise ValueError(f"{name}: encrypted PDFs are not supported.")
+            total = document.page_count
+            if not total:
+                raise ValueError(f"{name}: PDF contains no pages.")
+            pages = []
+            previews = []
+            preview_pages = []
+            scanned = []
+            visual = []
+            size = 0
+            for index in range(min(total, MAX_PDF_PAGES)):
+                page = document[index]
+                text = page.get_text("text", sort=True).strip()
+                if not text:
+                    scanned.append(index + 1)
+                try:
+                    has_images = bool(page.get_images())
+                except (RuntimeError, ValueError):
+                    has_images = False
+                if has_images:
+                    visual.append(index + 1)
+                if text:
+                    entry = f"[Page {index + 1}]\n{text}"
+                    if size + len(entry.encode("utf-8")) > MAX_EXTRACTED_TEXT_BYTES:
+                        break
+                    pages.append(entry)
+                    size += len(entry.encode("utf-8"))
+            for page_number in list(dict.fromkeys(scanned + visual))[:MAX_PDF_PREVIEWS]:
+                page = document[page_number - 1]
+                if page.rect.width * page.rect.height <= 36_000_000 and max(page.rect.width, page.rect.height) <= 16000:
+                    scale = min(1.6, 1300 / max(page.rect.width, page.rect.height, 1))
+                    pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                    previews.append(pixmap.tobytes("png"))
+                    preview_pages.append(page_number)
+            text = "\n\n".join(pages)
+            note = f"PDF: {total} page(s); extracted text from up to {min(total, MAX_PDF_PAGES)} pages."
+            if total > MAX_PDF_PAGES:
+                note += f" The remaining {total - MAX_PDF_PAGES} pages were not read."
+            if scanned:
+                note += f" No extractable text on page(s): {', '.join(map(str, scanned[:15]))}."
+            if visual:
+                note += f" Image-bearing page(s): {', '.join(map(str, visual[:15]))}."
+            if previews:
+                note += f" Page preview(s) supplied for visual inspection: {', '.join(map(str, preview_pages))}."
+            if len(text) > 100000:
+                note += " Extracted text is truncated to 100000 characters for model input."
+            if not text and not previews:
+                note += " No readable text or safe page preview was available."
+            return text, previews, note, preview_pages
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"{name}: could not safely read this PDF.") from exc
+
+
+def _text_attachment(name, text):
+    if len(text.encode("utf-8")) > MAX_EXTRACTED_TEXT_BYTES:
+        raise ValueError(f"{name}: extracted text exceeds the 2 MB limit.")
+    return Attachment(name=name, mime_type="text/plain", data=f"\n--- {name} ---\n{text}".encode(), text=text)
 
 
 def prepare_upload(upload):
@@ -138,19 +232,43 @@ def prepare_upload(upload):
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"{name}: file exceeds the 12 MB limit.")
     mime = (upload.content_type or "").lower()
+    if mime in {"image/jpg", "image/pjpeg"}:
+        mime = "image/jpeg"
+    if mime in {"", "application/octet-stream"} and suffix in EXTENSION_MIME:
+        mime = EXTENSION_MIME[suffix]
     if mime in ALLOWED_IMAGES or mime == "application/pdf":
         _validate_binary_signature(name, mime, data)
+        if mime == "application/pdf":
+            text, previews, note, preview_pages = _extract_pdf(name, data)
+            return Attachment(name=name, mime_type=mime, data=data, text=text, previews=previews, note=note, preview_pages=preview_pages)
         return Attachment(name=name, mime_type=mime, data=data)
     if suffix in TEXT_EXTENSIONS:
         try:
-            text = data.decode("utf-8-sig")
+            encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+            text = data.decode(encoding)
         except UnicodeDecodeError as exc:
-            raise ValueError(f"{name}: text file must be UTF-8.") from exc
-        return Attachment(name=name, mime_type="text/plain", data=f"\\n--- {name} ---\\n{text}".encode())
+            raise ValueError(f"{name}: text file must be UTF-8 or UTF-16 with a BOM.") from exc
+        return _text_attachment(name, text)
     if suffix == ".docx":
-        text = _extract_docx(name, data)
-        return Attachment(name=name, mime_type="text/plain", data=f"\\n--- {name} ---\\n{text}".encode())
+        return _text_attachment(name, _extract_docx(name, data))
     if suffix == ".xlsx":
-        text = _extract_xlsx(name, data)
-        return Attachment(name=name, mime_type="text/plain", data=f"\\n--- {name} ---\\n{text}".encode())
+        return _text_attachment(name, _extract_xlsx(name, data))
     raise ValueError(f"{name}: unsupported file type. Use images, PDF, DOCX, XLSX, TXT, CSV, JSON or Markdown.")
+
+
+def attachment_content(attachment):
+    """Text and visual fallback for providers without native PDF input."""
+    if attachment.mime_type == "application/pdf":
+        if attachment.text:
+            yield "text", attachment.name, f"\n\nAttachment {attachment.name}:\n{attachment.note}\n{attachment.text[:100000]}"
+        else:
+            yield "text", attachment.name, f"\n\nAttachment {attachment.name}: {attachment.note}"
+        for index, preview in enumerate(attachment.previews):
+            page = attachment.preview_pages[index] if index < len(attachment.preview_pages) else index + 1
+            yield "image", f"{attachment.name} page {page}", preview
+    elif attachment.mime_type.startswith("image/"):
+        yield "image", attachment.name, attachment.data
+    elif attachment.mime_type.startswith("text/") or attachment.mime_type == "application/json":
+        yield "text", attachment.name, f"\n\nAttachment {attachment.name}:\n{attachment.data.decode('utf-8', 'replace')[:100000]}"
+    else:
+        yield "text", attachment.name, f"Attachment {attachment.name} ({attachment.mime_type}) was not parsed; do not claim to have read it."

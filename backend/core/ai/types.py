@@ -5,6 +5,10 @@ class Attachment:
     name: str
     mime_type: str
     data: bytes
+    text: str = ""
+    previews: list[bytes] = field(default_factory=list)
+    note: str = ""
+    preview_pages: list[int] = field(default_factory=list)
 @dataclass
 class AIRequest:
     prompt: str

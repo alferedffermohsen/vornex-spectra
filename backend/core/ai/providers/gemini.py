@@ -66,6 +66,8 @@ class GeminiProvider(AIProvider):
         contents = [request.prompt]
         for attachment in request.attachments:
             contents.append(types.Part.from_bytes(data=attachment.data, mime_type=attachment.mime_type))
+            if attachment.mime_type == "application/pdf" and attachment.note:
+                contents.append(f"Attachment {attachment.name}: {attachment.note}")
         return contents
 
     def _build_config(self, request):

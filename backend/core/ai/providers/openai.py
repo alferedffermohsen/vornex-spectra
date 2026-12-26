@@ -6,8 +6,9 @@ import urllib.error
 import urllib.request
 
 from ..base import AIProvider
-from ..catalogue import chat_model, group_for, model_metadata, preferred_rank
+from ..catalogue import chat_model, group_for, model_allowed, model_metadata, preferred_rank, thinking_supported
 from ..exceptions import ProviderAuthenticationError, ProviderNotConfigured, ProviderRateLimitError, ProviderUnavailableError, ProviderRequestError
+from ..files import attachment_content
 from ..types import AIRequest, AIResponse
 
 logger = logging.getLogger(__name__)
@@ -67,13 +68,13 @@ class OpenAIProvider(AIProvider):
     def _content(request):
         content = [{"type": "text", "text": request.prompt}]
         for attachment in request.attachments:
-            if attachment.mime_type.startswith("image/"):
-                encoded = base64.b64encode(attachment.data).decode("ascii")
-                content.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (attachment.mime_type, encoded)}})
-            elif attachment.mime_type.startswith("text/") or attachment.mime_type == "application/json":
-                content.append({"type": "text", "text": "\n\nAttachment %s:\n%s" % (attachment.name, attachment.data.decode("utf-8", "replace")[:30000])})
-            else:
-                content.append({"type": "text", "text": "Attachment %s (%s) cannot be parsed by this provider." % (attachment.name, attachment.mime_type)})
+            for kind, name, value in attachment_content(attachment):
+                if kind == "image":
+                    encoded = base64.b64encode(value).decode("ascii")
+                    mime = attachment.mime_type if attachment.mime_type.startswith("image/") else "image/png"
+                    content.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, encoded)}})
+                else:
+                    content.append({"type": "text", "text": value})
         return content
 
     def _payload(self, request, stream=False):
@@ -87,12 +88,18 @@ class OpenAIProvider(AIProvider):
             if not models:
                 raise ProviderRequestError("No supported OpenAI chat models are available for this API key.")
             model = models[0]["id"]
-        return {"model": model, "messages": messages, "stream": stream}
+        payload = {"model": model, "messages": messages, "stream": stream}
+        if thinking_supported(self.name, model):
+            payload["reasoning_effort"] = "high" if request.thinking_mode else "none"
+        return payload
 
     def generate(self, request):
         if not self.is_configured():
             raise ProviderNotConfigured("OPENAI_API_KEY is not configured.")
-        with self._request("/chat/completions", self._payload(request)) as response:
+        payload = self._payload(request)
+        if not model_allowed({"id": payload["model"], "provider": self.name}):
+            raise ProviderNotConfigured("This model has no verified free access for this account.")
+        with self._request("/chat/completions", payload) as response:
             data = json.load(response)
         choice = (data.get("choices") or [{}])[0]
         usage = data.get("usage") or {}
@@ -105,6 +112,8 @@ class OpenAIProvider(AIProvider):
         if not self.is_configured():
             raise ProviderNotConfigured("OPENAI_API_KEY is not configured.")
         payload = self._payload(request, stream=True)
+        if not model_allowed({"id": payload["model"], "provider": self.name}):
+            raise ProviderNotConfigured("This model has no verified free access for this account.")
         self.last_stream_model = payload["model"]
         with self._request("/chat/completions", payload, stream=True) as response:
             for raw_line in response:
