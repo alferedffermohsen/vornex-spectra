@@ -57,6 +57,7 @@ def message_record(message, owner_name="User"):
         "content": message.content,
         "attachments": list(message.attachments or []),
         "sources": sources,
+        "thinking_mode": message.thinking_mode,
     }
 
 

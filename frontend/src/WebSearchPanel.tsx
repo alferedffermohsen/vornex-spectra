@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { apiFetch } from './api'
-import { safeSourceUrl, sourceHost, type SearchInfo, type Source } from './chatState'
+import { ArrowUpRight, ChevronRight, Globe2, Search, X } from 'lucide-react'
+import { safeSourceUrl, sourceEvidenceLabel, sourceHost, type SearchInfo, type Source } from './chatState'
 
 export default function WebSearchPanel({
   open,
@@ -103,9 +104,9 @@ export default function WebSearchPanel({
         aria-labelledby="web-search-title"
       >
         <button className="help-close" aria-label="بستن جست‌وجوی وب" onClick={onClose}>
-          ×
+          <X size={20}/>
         </button>
-        <div className="help-mark">⌕</div>
+        <div className="help-mark"><Globe2 size={24}/></div>
         <h2 id="web-search-title">جست‌وجوی وب</h2>
         <p>
           برای اخبار، اطلاعات تازه یا پیدا کردن یک وب‌سایت، عبارت مورد نظرت را وارد کن. نتایج با لینک منبع نمایش داده
@@ -126,7 +127,7 @@ export default function WebSearchPanel({
             }}
             placeholder="مثلاً: آخرین اخبار هوش مصنوعی"
           />
-          <button disabled={busy || !query.trim()}>{busy ? 'در حال جست‌وجو…' : 'جست‌وجو'}</button>
+          <button disabled={busy || !query.trim()}><Search size={17}/>{busy ? 'در حال جست‌وجو…' : 'جست‌وجو'}</button>
         </form>
         {error && (
           <p className="search-unavailable" role="alert">
@@ -143,7 +144,7 @@ export default function WebSearchPanel({
             عبارت قابل جست‌وجویی پیدا نشد؛ عبارت دقیق‌تری وارد کن.
           </p>
         )}
-        {state?.state === 'ok' && results.length === 0 && (
+        {(state?.state === 'no_results' || (state?.state === 'ok' && results.length === 0)) && (
           <p className="search-unavailable" role="status">
             نتیجه‌ای پیدا نشد؛ عبارت کوتاه‌تر یا دقیق‌تری امتحان کن.
           </p>
@@ -152,7 +153,7 @@ export default function WebSearchPanel({
           <>
             <div className="web-search-meta">
               <span>{results.length} منبع عمومی</span>
-              <small>{state?.engine || ''}</small>
+              <small>{state?.engine === 'official_reference' ? 'منبع رسمی' : state?.engine || ''}</small>
             </div>
             <ul className="web-search-results">
               {results
@@ -161,13 +162,14 @@ export default function WebSearchPanel({
                   <li key={source.url}>
                     <a href={safeSourceUrl(source.url)} target="_blank" rel="noopener noreferrer">
                       <b>{source.title}</b>
-                      <small dir="ltr">{sourceHost(source.url)} ↗</small>
+                      <small dir="ltr">{sourceHost(source.url)} <ArrowUpRight size={13}/></small>
                     </a>
+                    <span className="source-evidence">{source.authority === 'official' ? 'منبع رسمی · ' : ''}{sourceEvidenceLabel(source)}</span>
                     {source.snippet && <p>{source.snippet}</p>}
                     {source.published_at && <time>{source.published_at}</time>}
                     {onUseUrl && (
                       <button className="web-search-use" type="button" onClick={() => onUseUrl(source.url)}>
-                        بررسی این لینک در گفتگو
+                        <ChevronRight size={14}/> بررسی این لینک در گفتگو
                       </button>
                     )}
                   </li>

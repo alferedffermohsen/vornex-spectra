@@ -6,7 +6,7 @@ from django.core.cache import cache
 from google import genai
 from google.genai import types
 from ..base import AIProvider
-from ..catalogue import chat_model, group_for, model_metadata, preferred_rank
+from ..catalogue import chat_model, group_for, model_metadata, preferred_rank, thinking_supported
 from ..exceptions import ProviderAuthenticationError, ProviderRateLimitError, ProviderUnavailableError, ProviderRequestError
 from ..types import AIRequest, AIResponse
 
@@ -76,7 +76,19 @@ class GeminiProvider(AIProvider):
         }
         if request.task == "website_opportunity_analysis":
             options["response_mime_type"] = "application/json"
+        if request.thinking_mode and thinking_supported(self.name, request.model or self.model):
+            options["thinking_config"] = types.ThinkingConfig(thinking_level=types.ThinkingLevel.HIGH, include_thoughts=False)
         return types.GenerateContentConfig(**options)
+
+    @staticmethod
+    def _visible_text(chunk):
+        candidates = getattr(chunk, "candidates", None)
+        if isinstance(candidates, (list, tuple)) and candidates:
+            content = getattr(candidates[0], "content", None)
+            parts = getattr(content, "parts", None)
+            if isinstance(parts, (list, tuple)):
+                return "".join(part.text for part in parts if isinstance(getattr(part, "text", None), str) and not getattr(part, "thought", False))
+        return getattr(chunk, "text", "") or ""
 
     @staticmethod
     def _translate_error(exc, streaming=False):
@@ -150,11 +162,11 @@ class GeminiProvider(AIProvider):
                         self._translate_error(fallback_exc, streaming=True)
                     model = fallback
                     self.last_stream_model = fallback
-            text = getattr(first, "text", "") or ""
+            text = self._visible_text(first)
             if text:
                 yield text
             for chunk in iterator:
-                text = getattr(chunk, "text", "") or ""
+                text = self._visible_text(chunk)
                 if text:
                     yield text
         except Exception as exc:
@@ -195,7 +207,7 @@ class GeminiProvider(AIProvider):
         result, model = self._generate_with_recovery(model, self._build_contents(request), self._build_config(request))
         usage = getattr(result, "usage_metadata", None)
         return AIResponse(
-            text=getattr(result, "text", "") or "",
+            text=self._visible_text(result),
             provider=self.name,
             model=model,
             input_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),

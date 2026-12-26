@@ -153,7 +153,7 @@ class _FakeGemini:
     def list_models(self):
         return [
             {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "group": "recommended", "capability": "chat", "available": True},
-            {"id": "gemini-3.1-pro-preview", "name": "Gemini 3.1 Pro Preview", "group": "reasoning", "capability": "chat", "available": True},
+            {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite", "group": "fast", "capability": "chat", "available": True},
         ]
 
 
@@ -179,7 +179,7 @@ class ChatAttachmentContinuityTests(TestCase):
     def test_attachment_survives_followup_and_model_switch(self, _router, generate):
         generate.side_effect = [
             AIResponse(text="File received.", provider="gemini", model="gemini-3.8-flash"),
-            AIResponse(text="I still have the document.", provider="gemini", model="gemini-3.1-pro-preview"),
+            AIResponse(text="I still have the document.", provider="gemini", model="gemini-3.5-flash-lite"),
         ]
         upload = SimpleUploadedFile("requirements.txt", b"Build a Django and React platform.", content_type="text/plain")
         first = self.client.post("/api/ai/chat/", {"prompt": "Read this requirements file", "model": "gemini-3.8-flash", "files": upload})
@@ -188,12 +188,12 @@ class ChatAttachmentContinuityTests(TestCase):
         second = self.client.post("/api/ai/chat/", {
             "prompt": "Continue from the same document, do not ask me to upload it again.",
             "conversation_id": conversation_id,
-            "model": "gemini-3.1-pro-preview",
+            "model": "gemini-3.5-flash-lite",
         })
         self.assertEqual(second.status_code, 200)
         self.assertEqual(generate.call_count, 2)
         second_request = generate.call_args_list[1].kwargs
-        self.assertEqual(second_request["model"], "gemini-3.1-pro-preview")
+        self.assertEqual(second_request["model"], "gemini-3.5-flash-lite")
         self.assertEqual(len(second_request["attachments"]), 1)
         self.assertIn(b"Build a Django and React platform.", second_request["attachments"][0].data)
         detail = self.client.get(f"/api/ai/conversations/{conversation_id}/")

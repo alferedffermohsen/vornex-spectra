@@ -44,6 +44,7 @@ class ChatMessage(models.Model):
     attachments = models.JSONField(default=list, blank=True)
     sources = models.JSONField(default=list, blank=True)
     search_info = models.JSONField(default=dict, blank=True)
+    thinking_mode = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -314,10 +315,16 @@ def delete_attachment_file(sender, instance, **kwargs):
 
 @receiver(post_delete, sender=WebsiteAudit)
 def delete_website_audit_screenshot(sender, instance, **kwargs):
-    if instance.screenshot:
-        instance.screenshot.delete(save=False)
-    if instance.mobile_screenshot:
-        instance.mobile_screenshot.delete(save=False)
+    for field in (instance.screenshot, instance.mobile_screenshot):
+        if not field:
+            continue
+        try:
+            field.delete(save=False)
+        except OSError:
+            # The report must still disappear when storage is unavailable or the
+            # screenshot has already been removed externally.
+            import logging
+            logging.getLogger(__name__).warning("Could not remove website audit screenshot %s", field.name)
 
 
 

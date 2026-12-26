@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { apiFetch } from './api'
 import { notify } from './ui'
+import { RefreshCw } from 'lucide-react'
 import './Strategy.css'
 
 type Memory = {
@@ -86,7 +87,7 @@ export default function Strategy(){
  }
  const s=analytics?.summary
  return <div className="strategy-workspace" dir="rtl">
-  <header className="strategy-heading"><div><div className="strategy-kicker">VORNEX / LEARNING LOOP</div><h1>حافظه راهبردی و تحلیل نتایج</h1><p>یادگیری از داده‌های ثبت‌شده در مسیر جذب مشتری؛ بدون حدس‌زدن علت موفقیت یا شکست.</p></div><button className="strategy-refresh" onClick={()=>{setError('');void load()}} disabled={busy}>به‌روزرسانی داده‌ها</button></header>
+  <header className="strategy-heading"><div><div className="strategy-kicker">VORNEX / LEARNING LOOP</div><h1>حافظه راهبردی و تحلیل نتایج</h1><p>یادگیری از داده‌های ثبت‌شده در مسیر جذب مشتری؛ بدون حدس‌زدن علت موفقیت یا شکست.</p></div><button className="strategy-refresh" onClick={()=>{setError('');void load()}} disabled={busy}><RefreshCw size={15}/> به‌روزرسانی داده‌ها</button></header>
   {error&&<div className="strategy-error" role="alert">{error}</div>}
    <section className="strategy-section owner-profile-section">
     <div className="strategy-section-title"><div><h2>پروفایل کاری VORNEX</h2><p>منبع مرجع خدمات، مهارت‌ها و قواعد ارتباطی. تا وقتی تأییدش نکنی، نباید مبنای تولید پیام یا پیشنهاد قرار بگیرد.</p></div><span className={profile.confirmed?'owner-profile-status confirmed':'owner-profile-status'}>{profile.confirmed?'تأییدشده':'پیش‌نویس؛ نیازمند تأیید'}</span></div>

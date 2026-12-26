@@ -215,7 +215,7 @@ class WebsiteAIAnalysisTests(TestCase):
     @patch("core.ai_analysis_views.AIRouter")
     @patch("core.ai_analysis_views.generate_text")
     def test_analysis_uses_explicitly_selected_provider_model(self, generate, router_cls):
-        router_cls.return_value.provider_name_for_model.return_value = "openai"
+        router_cls.return_value.provider_name_for_model.return_value = "gemini"
         generate.return_value = AIResponse(
             text=json.dumps({
                 "executive_summary": "خلاصه فارسی",
@@ -225,16 +225,16 @@ class WebsiteAIAnalysisTests(TestCase):
                 "limitations": [],
                 "next_step": "بررسی شواهد",
             }, ensure_ascii=False),
-            provider="openai", model="gpt-6-luna",
+            provider="gemini", model="gemini-4-hydrogen",
         )
         response = self.client.post(
             reverse("website-audit-ai-analysis", args=[self.audit.id]),
-            data=json.dumps({"model": "gpt-6-luna"}),
+            data=json.dumps({"model": "gemini-4-hydrogen"}),
             content_type="application/json",
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(generate.call_args.kwargs["model"], "gpt-6-luna")
-        self.assertEqual(response.json()["model"], "gpt-6-luna")
+        self.assertEqual(generate.call_args.kwargs["model"], "gemini-4-hydrogen")
+        self.assertEqual(response.json()["model"], "gemini-4-hydrogen")
 
     def test_analysis_rejects_another_owners_audit(self):
         other = get_user_model().objects.create_user(username="other-ai-audit", password="test-pass-12345")

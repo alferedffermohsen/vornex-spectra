@@ -371,6 +371,59 @@ class WebsiteAuditAPITests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([item["id"] for item in response.json()["items"]], [str(own.id)])
 
+    def test_bulk_deletion_is_owner_scoped_and_returns_deleted_ids(self):
+        owner = get_user_model().objects.create_user(username="audit-delete-owner", password="unused")
+        other = get_user_model().objects.create_user(username="audit-delete-other", password="unused")
+        own = WebsiteAudit.objects.create(owner=owner, submitted_url="https://example.com/own", status=WebsiteAudit.Status.FAILED)
+        foreign = WebsiteAudit.objects.create(owner=other, submitted_url="https://example.com/foreign", status=WebsiteAudit.Status.FAILED)
+        self.client.force_login(owner)
+        response = self.client.delete("/api/audits/", data=json.dumps({"ids": [str(own.id), str(foreign.id), str(own.id)]}), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"deleted": 1, "deleted_ids": [str(own.id)]})
+        self.assertFalse(WebsiteAudit.objects.filter(id=own.id).exists())
+        self.assertTrue(WebsiteAudit.objects.filter(id=foreign.id).exists())
+        self.assertEqual(self.client.get("/api/audits/").json()["total"], 0)
+
+    def test_bulk_delete_rejects_malformed_ids_without_deleting_reports(self):
+        own = WebsiteAudit.objects.create(owner=None, submitted_url="https://example.com/own")
+        response = self.client.delete("/api/audits/", data=json.dumps({"ids": [str(own.id), "invalid"]}), content_type="application/json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "invalid_audit_ids")
+        self.assertTrue(WebsiteAudit.objects.filter(id=own.id).exists())
+
+    def test_bulk_delete_all_removes_failed_and_running_reports_only_for_owner(self):
+        owner = get_user_model().objects.create_user(username="audit-delete-all", password="unused")
+        other = get_user_model().objects.create_user(username="audit-delete-all-other", password="unused")
+        for status in (WebsiteAudit.Status.FAILED, WebsiteAudit.Status.RUNNING, WebsiteAudit.Status.COMPLETED):
+            WebsiteAudit.objects.create(owner=owner, submitted_url="https://example.com/" + status, status=status)
+        foreign = WebsiteAudit.objects.create(owner=other, submitted_url="https://example.com/foreign")
+        self.client.force_login(owner)
+        response = self.client.delete("/api/audits/", data=json.dumps({"all": True}), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["deleted"], 3)
+        self.assertEqual(self.client.get("/api/audits/").json()["items"], [])
+        self.assertTrue(WebsiteAudit.objects.filter(id=foreign.id).exists())
+
+    def test_screenshot_storage_error_does_not_prevent_deletion(self):
+        audit = WebsiteAudit.objects.create(owner=None, submitted_url="https://example.com/", screenshot="website_audits/missing.jpg", mobile_screenshot="website_audits/mobile/missing.jpg")
+        with patch("django.core.files.storage.FileSystemStorage.delete", side_effect=OSError("storage unavailable")):
+            response = self.client.delete(f"/api/audits/{audit.id}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["deleted_ids"], [str(audit.id)])
+        self.assertFalse(WebsiteAudit.objects.filter(id=audit.id).exists())
+
+    @patch("core.website_views._BROWSER_AUDIT_SLOTS")
+    @patch("core.website_views.inspect_website_crawl")
+    def test_deleted_running_audit_is_not_recreated_by_worker(self, inspect, _slots):
+        from core.website_views import _run_website_audit
+        audit = WebsiteAudit.objects.create(owner=None, submitted_url="https://example.com/", status=WebsiteAudit.Status.RUNNING)
+        def inspection(*args, **kwargs):
+            WebsiteAudit.objects.filter(id=audit.id).delete()
+            return {"result": {"title": "Late result", "findings": []}, "screenshot": b"late screenshot"}
+        inspect.side_effect = inspection
+        _run_website_audit(str(audit.id), audit.submitted_url, 2)
+        self.assertFalse(WebsiteAudit.objects.filter(id=audit.id).exists())
+
     @override_settings(MEDIA_ROOT=tempfile.gettempdir())
     @patch("core.website_views.inspect_website")
     def test_audit_persists_result_screenshot_and_prospect_evidence(self, inspect):
@@ -411,6 +464,7 @@ class WebsiteAuditAPITests(TestCase):
         screenshot_response.close()
         delete_response = self.client.delete(f"/api/audits/{audit.id}/")
         self.assertEqual(delete_response.status_code, 200)
+        self.assertEqual(delete_response.json()["deleted_ids"], [str(audit.id)])
         self.assertFalse(WebsiteAudit.objects.filter(id=audit.id).exists())
         self.assertFalse(os.path.exists(screenshot_path))
 
