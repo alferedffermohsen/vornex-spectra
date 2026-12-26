@@ -1,5 +1,6 @@
 import os
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from .catalogue import model_allowed, provider_for_model
 from .exceptions import AIError, ProviderNotConfigured, ProviderAuthenticationError, ProviderRateLimitError, ProviderUnavailableError
@@ -43,16 +44,21 @@ class AIRouter:
         return self._provider(self.default_provider)
 
     def all_models(self):
-        models = []
-        for name in self.registry:
-            provider = self._provider(name)
-            if provider and provider.is_configured():
-                try:
-                    models.extend(item for item in provider.list_models()
-                                  if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] and item.get("available", True) is not False)
-                except Exception:
-                    logger.exception("Could not load models for provider %s", name)
-        return models
+        def load(name):
+            try:
+                provider = self._provider(name)
+                if not provider or not provider.is_configured():
+                    return []
+                return [item for item in provider.list_models() if isinstance(item, dict) and isinstance(item.get("id"), str)
+                        and item["id"] and item.get("available", True) is not False]
+            except Exception:
+                logger.exception("Could not load models for provider %s", name)
+                return []
+
+        if not self.registry:
+            return []
+        with ThreadPoolExecutor(max_workers=min(len(self.registry), 3)) as executor:
+            return [item for items in executor.map(load, self.registry) for item in items]
 
     def generate(self, request):
         selected_name = self.provider_name_for_model(request.model) if request.model else None

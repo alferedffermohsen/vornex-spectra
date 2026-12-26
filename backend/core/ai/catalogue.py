@@ -13,11 +13,21 @@ CANDIDATES = {
         ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "fast"),
         ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "fast"),
         ("gemini-3-flash-preview", "Gemini 3 Flash Preview", "fast"),
+        ("gemini-4-carbon", "Gemini 4 Carbon", "general"),
+        ("gemini-4-neon", "Gemini 4 Neon", "general"),
+        ("gemini-4-argon", "Gemini 4 Argon", "general"),
+        ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", "reasoning"),
+        ("gemini-3.1-pro-preview-customtools", "Gemini 3.1 Pro Preview Customtools", "reasoning"),
     ),
-    "openai": (("gpt-6-luna", "GPT-6 Luna", "recommended"),),
+    "openai": (
+        ("gpt-6-luna", "GPT-6 Luna", "recommended"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra", "general"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol", "general"),
+    ),
     "xai": (
         ("grok-4.7", "Grok 4.7", "recommended"),
         ("grok-4.6", "Grok 4.6", "reasoning"),
+        ("grok-4.5", "Grok 4.5", "general"),
         ("grok-4.3", "Grok 4.3", "fast"),
     ),
 }
@@ -28,10 +38,11 @@ PRICING_URLS = {
     "xai": "https://docs.x.ai/developers/pricing",
 }
 
-GEMINI_FREE_TIER = frozenset(model_id for model_id, _, _ in CANDIDATES["gemini"])
+GEMINI_FREE_TIER = frozenset({"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"})
 GEMINI_PAID = frozenset({"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"})
 OPENAI_KNOWN_PAID = frozenset({"gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"})
 XAI_KNOWN_PAID = frozenset(model_id for model_id, _, _ in CANDIDATES["xai"])
+XAI_THINK_MODELS = frozenset({"grok-4.7", "grok-4.6", "grok-4.3"})
 XAI_IMAGE_MODELS = frozenset({"grok-imagine-image", "grok-imagine-image-2.0"})
 
 
@@ -52,7 +63,8 @@ def account_entitlement(provider, model_id):
     This is an opt-in local configuration, never evidence of a public free tier.
     Expiry is checked on every request; an invalid/expired date fails closed.
     """
-    if (provider, model_id) not in {("openai", "gpt-6-luna"), *(("xai", model) for model in XAI_KNOWN_PAID | XAI_IMAGE_MODELS)}:
+    known = {("gemini", model) for model in GEMINI_PAID} | {("openai", model) for model in OPENAI_KNOWN_PAID} | {("xai", model) for model in XAI_KNOWN_PAID | XAI_IMAGE_MODELS}
+    if (provider, model_id) not in known:
         return False
     configured = {item.strip().lower() for item in os.getenv("AI_VERIFIED_FREE_MODEL_ENTITLEMENTS", "").split(",") if item.strip()}
     if f"{provider}:{model_id}" not in configured:
@@ -82,7 +94,7 @@ def pricing_for(provider, model_id):
 def thinking_supported(provider, model_id):
     return ((provider == "gemini" and model_id in GEMINI_FREE_TIER)
             or (provider == "openai" and model_id == "gpt-6-luna")
-            or (provider == "xai" and model_id in XAI_KNOWN_PAID))
+            or (provider == "xai" and model_id in XAI_THINK_MODELS))
 
 
 def model_allowed(item):
@@ -91,9 +103,9 @@ def model_allowed(item):
     model_id = item["id"].lower()
     provider = item.get("provider") or provider_for_model(model_id)
     if provider == "gemini":
-        return model_id in GEMINI_FREE_TIER
+        return model_id in GEMINI_FREE_TIER or (model_id in GEMINI_PAID and account_entitlement(provider, model_id))
     if provider == "openai":
-        return model_id == "gpt-6-luna" and account_entitlement(provider, model_id)
+        return model_id in OPENAI_KNOWN_PAID and account_entitlement(provider, model_id)
     if provider == "xai":
         return model_id in XAI_KNOWN_PAID and account_entitlement(provider, model_id)
     return False
@@ -139,8 +151,7 @@ def candidate_models(provider, configured=False):
                  availability=("account_entitlement_not_in_catalogue" if account_entitlement(provider, model_id)
                                else "paid_api" if pricing_for(provider, model_id)[0] == "paid_api"
                                else "not_configured" if not configured else "not_in_catalogue"))
-            for model_id, name, group in CANDIDATES.get(provider, ())
-            if model_allowed({"id": model_id, "provider": provider}) or provider == "xai"]
+            for model_id, name, group in CANDIDATES.get(provider, ())]
 
 
 def gemini_group(model_id):
@@ -174,13 +185,13 @@ def chat_model(provider, model_id):
     if provider == "openai":
         if not model_id.startswith("gpt-"):
             return False
-        if re.search(r"(?:codex|audio|realtime|transcribe|tts|embedding|moderation|image|instruct|search|mini|nano|oss|chat-latest|gpt-4|gpt-3)", model_id):
-            return False
-        if re.search(r"-20\d{2}(?:-\d{2}-\d{2})?$", model_id):
+        if re.search(r"(?:codex|audio|realtime|transcribe|tts|embedding|moderation|image|instruct|search|oss|chat-latest)", model_id):
             return False
         return True
     if provider == "xai":
-        return model_id in XAI_KNOWN_PAID
+        if not model_id.startswith("grok-"):
+            return False
+        return not re.search(r"(?:imagine|image|video|audio|voice|tts|embedding|moderation|transcribe)", model_id)
     return False
 
 
@@ -191,18 +202,23 @@ def group_for(provider, model_id):
     if model_id == "gpt-6-luna":
         return "recommended"
     if provider == "xai":
-        return "reasoning" if model_id == "grok-4.6" else "fast" if model_id == "grok-4.3" else "recommended"
+        if model_id == "grok-4.6" or "reason" in model_id or "think" in model_id:
+            return "reasoning"
+        if model_id == "grok-4.3" or any(word in model_id for word in ("fast", "mini", "lite")):
+            return "fast"
+        return "recommended" if model_id == "grok-4.7" else "general"
     return gemini_group(model_id) if provider == "gemini" else openai_group(model_id)
 
 
 def preferred_rank(provider, model_id):
     known = [candidate for candidate, _, _ in CANDIDATES.get(provider, ())]
-    if model_id in known:
-        return 0, known.index(model_id)
     if provider == "gemini" and model_id in GEMINI_PAID:
         return 0, 2
+    if model_id in known:
+        return 0, known.index(model_id)
     if provider == "openai" and model_id in OPENAI_KNOWN_PAID:
         return 0, sorted(OPENAI_KNOWN_PAID).index(model_id)
-    match = re.search(r"(?:gemini|gpt)-(\d+(?:\.\d+)*)", model_id)
+    match = re.search(r"(?:gemini|gpt|grok)-(\d+(?:\.\d+)*)", model_id)
     version = tuple(int(x) for x in match.group(1).split(".")) if match else (0,)
+    version += (0,) * max(0, 3 - len(version))
     return 1, tuple(-value for value in version), model_id
