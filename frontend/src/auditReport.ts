@@ -30,7 +30,9 @@ export function buildAuditMarkdown(a: any, r: any) {
   if (staticRoot || crawl?.inspection_modes?.static_html > 0) {
     out.push(!staticRoot && crawl?.inspection_modes?.browser > 0
       ? '> بخشی از صفحات فقط از HTML عمومی بررسی شد؛ اجرای JavaScript، چیدمان موبایل و زمان‌بندی عملکرد برای آن صفحات ارزیابی نشد.'
-      : '> مرورگر در این نوبت در دسترس نبود؛ محتوای HTML عمومی بررسی شد، اما اجرای JavaScript، اسکرین‌شات، چیدمان موبایل و زمان‌بندی عملکرد ارزیابی نشد.', '');
+      : '> بررسی مرورگر در این نوبت کامل نشد؛ محتوای HTML عمومی بررسی شد، اما اجرای JavaScript، اسکرین‌شات، چیدمان موبایل و زمان‌بندی عملکرد ارزیابی نشد.', '');
+  } else if (a?.result?.page_data?.mobile_layout_unavailable) {
+    out.push('> بررسی چیدمان موبایل در این نوبت کامل نشد؛ یافته‌های دسکتاپ همچنان در گزارش آمده‌اند.', '');
   }
   if (crawl) {
     out.push(

@@ -6,6 +6,7 @@ import re
 import tempfile
 import textwrap
 from datetime import datetime, timezone as dt_timezone
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -993,6 +994,115 @@ class ScreenshotOptionalCrawlRegressionTests(TestCase):
         inspection = inspect_website("https://93.184.216.34/")
         self.assertEqual(inspection["result"]["inspection_mode"], "static_html")
         static.assert_called_once()
+
+    @patch("core.website_audit._inspect_static")
+    @patch("core.website_audit.sync_playwright")
+    def test_unexpected_browser_errors_recover_from_public_html(self, playwright, static):
+        browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        static.return_value = {"result": {"inspection_mode": "static_html"}, "screenshot": None}
+        for error in (RuntimeError("browser process failed"), OSError("browser process unavailable")):
+            with self.subTest(error=type(error).__name__):
+                page.goto.side_effect = error
+                inspection = inspect_website("https://93.184.216.34/")
+                self.assertEqual(inspection["result"]["inspection_mode"], "static_html")
+        self.assertEqual(static.call_count, 2)
+
+    @patch("core.website_audit._inspect_static")
+    @patch("core.website_audit.sync_playwright")
+    def test_static_failure_preserves_the_actionable_website_error(self, playwright, static):
+        browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        page.goto.side_effect = RuntimeError("browser process failed")
+        static.side_effect = WebsiteAuditError("website_unreachable", "ارتباط با وب‌سایت برقرار نشد.", 502)
+        with self.assertRaises(WebsiteAuditError) as error:
+            inspect_website("https://93.184.216.34/")
+        self.assertEqual(error.exception.code, "website_unreachable")
+
+    @patch("core.website_audit._inspect_static")
+    @patch("core.website_audit.sync_playwright")
+    def test_cancelled_browser_failure_does_not_start_static_fallback(self, playwright, static):
+        from core.website_audit import WebsiteAuditCancelled
+        browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        page.goto.side_effect = RuntimeError("browser process failed")
+        from unittest.mock import Mock
+        cancel = Mock(side_effect=[None, None, WebsiteAuditCancelled()])
+        with self.assertRaises(WebsiteAuditCancelled):
+            inspect_website("https://93.184.216.34/", cancel_check=cancel)
+        static.assert_not_called()
+
+    @patch("core.website_audit._inspect_static")
+    @patch("core.website_audit.sync_playwright")
+    def test_invalid_browser_page_data_uses_static_fallback(self, playwright, static):
+        browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        page.goto.return_value.status = 200
+        page.goto.return_value.headers = {}
+        page.title.return_value = "Example"
+        page.locator.return_value.inner_text.return_value = "Public content"
+        page.evaluate.return_value = None
+        static.return_value = {"result": {"inspection_mode": "static_html"}, "screenshot": None}
+        inspection = inspect_website("https://93.184.216.34/", capture_screenshots=False)
+        self.assertEqual(inspection["result"]["inspection_mode"], "static_html")
+        static.assert_called_once()
+
+    @patch("core.website_audit._inspect_static")
+    @patch("core.website_audit.sync_playwright")
+    def test_missing_browser_headers_do_not_abort_inspection(self, playwright, static):
+        browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        page.url = "https://93.184.216.34/"
+        page.goto.return_value.status = 200
+        page.goto.return_value.headers = None
+        page.title.return_value = "Example"
+        page.locator.return_value.inner_text.return_value = "Public content"
+        page.evaluate.side_effect = [{"title": "Example", "description": "Description"}, {}]
+        inspection = inspect_website("https://93.184.216.34/", capture_screenshots=False)
+        self.assertEqual(inspection["result"]["inspection_mode"], "browser")
+        static.assert_not_called()
+
+    @patch("core.website_audit._inspect_static")
+    @patch("core.website_audit.sync_playwright")
+    def test_mobile_failure_keeps_available_desktop_findings(self, playwright, static):
+        browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        page.url = "https://93.184.216.34/"
+        page.goto.return_value.status = 200
+        page.goto.return_value.headers = {}
+        page.title.return_value = "Example"
+        page.locator.return_value.inner_text.return_value = "Public content"
+        page.evaluate.side_effect = [{"title": "Example", "description": "Description"}, RuntimeError("mobile sampling failed")]
+        inspection = inspect_website("https://93.184.216.34/", capture_screenshots=False)
+        self.assertEqual(inspection["result"]["inspection_mode"], "browser")
+        self.assertTrue(inspection["result"]["page_data"]["mobile_layout_unavailable"])
+        static.assert_not_called()
+
+    @skipUnless(os.getenv("SPECTRA_CHROMIUM_EXECUTABLE"), "Set SPECTRA_CHROMIUM_EXECUTABLE to run real Chromium regressions")
+    @patch("core.website_audit._fetch_same_host_resource")
+    def test_real_browser_handles_svg_and_html_links_without_static_fallback(self, fetch):
+        from playwright.sync_api import Page
+        original = Page.goto
+        html = '<html lang="en"><head><title>Fixture</title></head><body><main><h1>Fixture</h1><svg xmlns="http://www.w3.org/2000/svg"><a href="/svg"><text>SVG link</text></a><a xlink:href="/legacy" xmlns:xlink="http://www.w3.org/1999/xlink"><text>Legacy</text></a></svg><a href="/about">About</a></main></body></html>'
+        def goto(page, *args, **kwargs):
+            page.route("https://93.184.216.34/**", lambda route: route.fulfill(status=200, content_type="text/html", body=html))
+            return original(page, *args, **kwargs)
+        with patch.object(Page, "goto", goto):
+            inspection = inspect_website("https://93.184.216.34/", capture_screenshots=False)
+        self.assertEqual(inspection["result"]["inspection_mode"], "browser")
+        self.assertEqual(inspection["result"]["page_data"]["links_count"], 3)
+        self.assertEqual(set(inspection["result"]["page_data"]["link_urls"]), {"https://93.184.216.34/svg", "https://93.184.216.34/legacy", "https://93.184.216.34/about"})
+        fetch.assert_not_called()
+
+    def test_static_jsonld_excessive_depth_is_reported_without_failing_the_page(self):
+        from core.website_static import PageParser
+        html = '<html><head><title>Fixture</title><script type="application/ld+json">' + '[' * 1100 + '0' + ']' * 1100 + '</script></head><body><main><h1>Fixture</h1></main></body></html>'
+        parser = PageParser("https://93.184.216.34/")
+        parser.feed(html)
+        parser.close()
+        data, _ = parser.page_data()
+        self.assertEqual(data["title"], "Fixture")
+        self.assertEqual(data["jsonld_invalid_count"], 1)
 
     @patch("core.website_audit._discover_sitemap_urls", return_value={"documents": [], "candidates": [], "errors": []})
     @patch("core.website_audit._load_robots_policy", return_value={"state": "missing", "status": 404, "rules": [], "sitemaps": []})
