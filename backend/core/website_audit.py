@@ -6,6 +6,9 @@ import xml.etree.ElementTree as ET
 import os
 import logging
 import fnmatch
+import shutil
+import re
+import time
 from urllib.parse import parse_qsl, urlsplit, urlunsplit, urljoin, urldefrag
 
 from django.utils import timezone
@@ -59,6 +62,11 @@ class WebsiteAuditError(Exception):
         self.message = message
         self.status = status
         super().__init__(message)
+
+
+class WebsiteAuditCancelled(WebsiteAuditError):
+    def __init__(self):
+        super().__init__("audit_cancelled", "بررسی سایت به درخواست شما متوقف شد.", 409)
 
 
 def resolve_public_target(hostname):
@@ -367,7 +375,7 @@ def build_findings(url, page_data, response_status, headers, observed_at):
 
 
 
-def inspect_keyboard_focus(page, max_steps=40):
+def inspect_keyboard_focus(page, max_steps=40, cancel_check=None):
     """Sample real Tab navigation without activating links, buttons, or form controls."""
     max_steps = max(1, min(int(max_steps), 60))
     candidate_count = page.evaluate(r"""() => {
@@ -382,6 +390,8 @@ def inspect_keyboard_focus(page, max_steps=40):
     seen = set()
     cycle_detected = False
     for step in range(max_steps):
+        if cancel_check:
+            cancel_check()
         page.keyboard.press("Tab")
         state = page.evaluate(r"""() => {
           const el = document.activeElement;
@@ -449,8 +459,77 @@ def inspect_keyboard_focus(page, max_steps=40):
     }
 
 
-def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
+def _browser_unavailable(exc):
+    message = str(exc).lower()
+    return any(value in message for value in ("executable doesn't exist", "executable does not exist", "browser was not found", "failed to launch", "missing dependencies", "shared libraries", "browser binary", "error while loading shared libraries"))
+
+
+def _inspect_static(target, timeout_ms, cancel_check=None):
+    from .website_static import PageParser
+
+    url = target["url"]
+    for _ in range(4):
+        if cancel_check:
+            cancel_check()
+        try:
+            fetched = _fetch_same_host_resource(
+                url, target, max_bytes=2 * 1024 * 1024, timeout=max(1, min(12, timeout_ms / 1000)),
+                accept="text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                user_agent="Mozilla/5.0 (compatible; VORNEX-SPECTRA/1.0; +passive website audit)",
+            )
+        except WebsiteAuditError as exc:
+            if cancel_check:
+                cancel_check()
+            raise WebsiteAuditError("website_unreachable", "ارتباط با وب‌سایت برقرار نشد یا پاسخ آن در زمان مجاز دریافت نشد.", 502) from exc
+        if cancel_check:
+            cancel_check()
+        if fetched.get("redirect_blocked") and fetched.get("location"):
+            try:
+                candidate = validate_target_url(urljoin(url, fetched["location"]))
+            except WebsiteAuditError:
+                break
+            if candidate["host"] != target["host"] or candidate["scheme"] != target["scheme"] or candidate["url"] == url:
+                break
+            url = candidate["url"]
+            continue
+        break
+    if fetched.get("redirect_blocked") or fetched.get("too_large"):
+        raise WebsiteAuditError("website_response_unavailable", "وب‌سایت پاسخ HTML قابل بررسی برنگرداند.", 502)
+    headers = {str(key).lower(): value for key, value in (fetched.get("headers") or {}).items()}
+    content_type = headers.get("content-type", "").lower()
+    if content_type and not any(value in content_type for value in ("text/html", "application/xhtml", "text/plain")):
+        raise WebsiteAuditError("unsupported_content_type", "این نشانی HTML وب‌سایت نیست؛ یک صفحه عمومی سایت را وارد کن.", 422)
+    encoding = "utf-8"
+    match = re.search(r"charset\s*=\s*['\"]?([\w.-]+)", content_type)
+    if match:
+        encoding = match.group(1)
+    try:
+        html = fetched.get("body", b"").decode(encoding, errors="replace")
+    except LookupError:
+        html = fetched.get("body", b"").decode("utf-8", errors="replace")
+    parser = PageParser(url)
+    parser.feed(html)
+    parser.close()
+    page_data, body_text = parser.page_data()
+    status = fetched.get("status")
+    access = _detect_access_challenge(status, headers, page_data["title"], body_text)
+    page_data["access_state"] = access
+    if access["detected"] or (status is not None and status >= 400):
+        page_data.update({"title": "", "description": "", "link_urls": [], "content_summary": {"headings": [], "paragraphs": [], "calls_to_action": [], "navigation_labels": []}})
+    observed = timezone.now()
+    findings = build_findings(url, page_data, status, headers, observed)
+    return {"result": {
+        "submitted_url": target["url"], "final_url": url, "http_status": status,
+        "title": page_data["title"], "description": page_data["description"], "observed_at": observed.isoformat(),
+        "page_data": page_data, "response_headers": headers, "request_count": 1, "findings": findings,
+        "inspection_mode": "static_html", "scope": "Static public HTML fallback; JavaScript rendering, screenshots, mobile layout, performance timing and keyboard checks were not assessed; passive inspection only",
+    }, "screenshot": None, "mobile_screenshot": None}
+
+
+def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_check=None):
     target = validate_target_url(raw_url)
+    if cancel_check:
+        cancel_check()
     request_counter = {"count": 0}
     browser = None
     try:
@@ -464,9 +543,18 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                 if os.name == "nt":
                     browser = playwright.chromium.launch(channel=os.getenv("SPECTRA_PLAYWRIGHT_CHANNEL", "msedge"), headless=True, args=launch_args)
                 else:
-                    browser = playwright.chromium.launch(headless=True, args=launch_args)
-            except PlaywrightError:
-                browser = playwright.chromium.launch(headless=True, args=launch_args)
+                    executable = os.getenv("SPECTRA_CHROMIUM_EXECUTABLE", "") or next((path for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable") if (path := shutil.which(name))), None)
+                    browser = playwright.chromium.launch(headless=True, args=launch_args, **({"executable_path": executable} if executable else {}))
+            except PlaywrightError as exc:
+                fallback_executable = os.getenv("SPECTRA_CHROMIUM_EXECUTABLE", "") or next((path for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable") if (path := shutil.which(name))), None)
+                try:
+                    browser = playwright.chromium.launch(headless=True, args=launch_args, **({"executable_path": fallback_executable} if fallback_executable else {}))
+                except PlaywrightError as fallback_exc:
+                    if cancel_check:
+                        cancel_check()
+                    if _browser_unavailable(fallback_exc):
+                        return _inspect_static(target, timeout_ms, cancel_check)
+                    raise fallback_exc from exc
             context = browser.new_context(
                 viewport={"width": 1440, "height": 1000},
                 accept_downloads=False,
@@ -480,6 +568,8 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                 request = route.request
                 request_counter["count"] += 1
                 try:
+                    if cancel_check:
+                        cancel_check()
                     parts = urlsplit(request.url)
                     if parts.scheme not in ("http", "https"):
                         route.abort()
@@ -495,12 +585,21 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                         route.abort()
                         return
                     route.continue_()
+                except WebsiteAuditCancelled:
+                    route.abort()
+                    raise
                 except Exception:
                     route.abort()
 
             page.route("**/*", guard_request)
+            if cancel_check:
+                cancel_check()
             response = page.goto(target["url"], wait_until="domcontentloaded", timeout=timeout_ms)
+            if cancel_check:
+                cancel_check()
             page.wait_for_timeout(180 if not capture_screenshots else 300)
+            if cancel_check:
+                cancel_check()
             response_status = response.status if response else None
             response_headers = {
                 key.lower(): value for key, value in (response.headers.items() if response else [])
@@ -527,6 +626,7 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                     },
                     "link_urls": [],
                     "links_count": 0,
+                    "inspection_mode": "browser",
                 }
                 findings = build_findings(
                     page.url, page_data, response_status, response_headers, observed_at
@@ -548,12 +648,15 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                     },
                     "request_count": request_counter["count"],
                     "findings": findings,
+                    "inspection_mode": "browser",
                     "scope": "access-restricted page; page content, SEO, accessibility, performance, and visual checks were not assessed; passive inspection only",
                 }
                 context.close()
                 browser.close()
                 browser = None
                 return {"result": result, "screenshot": None, "mobile_screenshot": None}
+            if cancel_check:
+                cancel_check()
             page_data = page.evaluate(r"""
               const text = (value) => (value || '').trim();
               const images = [...document.images];
@@ -709,6 +812,9 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                 resource_types: resourceByType
               };
             }""")
+            if cancel_check:
+                cancel_check()
+            page_data["inspection_mode"] = "browser"
             # Capture screenshots only for the crawl root; subpages still receive structural/mobile metrics.
             screenshot = None
             if capture_screenshots:
@@ -718,6 +824,8 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                 except Exception as exc:
                     logger.warning("Desktop screenshot capture failed for %s: %s", page.url, type(exc).__name__)
                     screenshot = None
+            if cancel_check:
+                cancel_check()
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_timeout(60 if capture_screenshots else 0)
             mobile_screenshot = None
@@ -728,6 +836,8 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                 except Exception as exc:
                     logger.warning("Mobile screenshot capture failed for %s: %s", page.url, type(exc).__name__)
                     mobile_screenshot = None
+            if cancel_check:
+                cancel_check()
             page_data["mobile_layout"] = page.evaluate(r"""() => {
               const width = window.innerWidth;
               const visible = [...document.querySelectorAll('body *')].filter(el => {
@@ -777,12 +887,22 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                 overflow_elements: overflowers
               };
             }""")
+            if cancel_check:
+                cancel_check()
             page.set_viewport_size({"width": 1440, "height": 1000})
             if capture_screenshots:
-                page_data["keyboard_focus"] = inspect_keyboard_focus(page, max_steps=30)
-                page_data["keyboard_focus_candidate_count"] = page_data["keyboard_focus"]["candidate_count"]
-                page_data["keyboard_focus_focused_count"] = page_data["keyboard_focus"]["focused_count"]
-                page_data["keyboard_focus_missing_indicator_count"] = page_data["keyboard_focus"]["missing_indicator_count"]
+                try:
+                    page_data["keyboard_focus"] = inspect_keyboard_focus(page, max_steps=30, **({"cancel_check": cancel_check} if cancel_check else {}))
+                    page_data["keyboard_focus_candidate_count"] = page_data["keyboard_focus"]["candidate_count"]
+                    page_data["keyboard_focus_focused_count"] = page_data["keyboard_focus"]["focused_count"]
+                    page_data["keyboard_focus_missing_indicator_count"] = page_data["keyboard_focus"]["missing_indicator_count"]
+                except WebsiteAuditCancelled:
+                    raise
+                except Exception as exc:
+                    logger.warning("Keyboard focus sampling failed for %s: %s", page.url, type(exc).__name__)
+                    page_data["keyboard_focus_unavailable"] = True
+            if cancel_check:
+                cancel_check()
             headers = response_headers
             status = response_status
             observed_at = timezone.now()
@@ -799,6 +919,7 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                     ) if key in headers
                 },
                 "request_count": request_counter["count"], "findings": findings,
+                "inspection_mode": "browser",
                 "scope": "single public page; sampled SEO, accessibility, performance, and up to 40 keyboard Tab focus steps; no controls activated; not a full WCAG conformance audit or Lighthouse score; passive inspection only",
             }
             context.close()
@@ -808,7 +929,12 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
     except WebsiteAuditError:
         raise
     except PlaywrightError as exc:
-        raise WebsiteAuditError("browser_inspection_failed", "The browser could not complete the page inspection.", 502) from exc
+        if cancel_check:
+            cancel_check()
+        message = str(exc).lower()
+        if _browser_unavailable(exc) or any(value in message for value in ("net::", "timeout", "navigation", "execution context", "target closed")):
+            return _inspect_static(target, timeout_ms, cancel_check)
+        raise WebsiteAuditError("browser_inspection_failed", "مرورگر نتوانست بررسی صفحه را کامل کند.", 502) from exc
     except Exception as exc:
         raise WebsiteAuditError("inspection_failed", "The website inspection failed unexpectedly.", 502) from exc
     finally:
@@ -819,7 +945,7 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True):
                 pass
 
 
-def _fetch_same_host_resource(raw_url, root_target, max_bytes=1024 * 1024, timeout=8):
+def _fetch_same_host_resource(raw_url, root_target, max_bytes=1024 * 1024, timeout=8, accept="text/plain, application/xml, text/xml, */*;q=0.1", user_agent="VORNEX-SPECTRA/1.0 (+passive website audit)"):
     """Fetch a small same-origin resource directly from its validated, pinned IPv4."""
     target = validate_target_url(raw_url)
     if target["host"] != root_target["host"] or target["scheme"] != root_target["scheme"]:
@@ -845,27 +971,54 @@ def _fetch_same_host_resource(raw_url, root_target, max_bytes=1024 * 1024, timeo
     try:
         connection.request("GET", path, headers={
             "Host": target["host"],
-            "User-Agent": "VORNEX-SPECTRA/1.0 (+passive website audit)",
-            "Accept": "text/plain, application/xml, text/xml, */*;q=0.1",
+            "User-Agent": user_agent,
+            "Accept": accept,
             "Accept-Encoding": "identity",
             "Connection": "close",
         })
         response = connection.getresponse()
+        headers = {key.lower(): value for key, value in response.getheaders()}
         if 300 <= response.status < 400:
-            return {"status": response.status, "body": b"", "redirect_blocked": True}
+            return {"status": response.status, "body": b"", "headers": headers, "location": headers.get("location", ""), "redirect_blocked": True}
         body = response.read(max_bytes + 1)
         if len(body) > max_bytes:
-            return {"status": response.status, "body": b"", "too_large": True}
-        return {"status": response.status, "body": body, "redirect_blocked": False}
+            return {"status": response.status, "body": b"", "headers": headers, "too_large": True}
+        return {"status": response.status, "body": body, "headers": headers, "redirect_blocked": False}
     except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
         raise WebsiteAuditError("resource_fetch_failed", "A same-host robots or sitemap resource could not be fetched safely.", 502) from exc
     finally:
         connection.close()
 
 
-def _load_robots_policy(root_target):
+def _fetch_following_same_origin(raw_url, root_target, max_bytes=1024 * 1024, cancel_check=None):
+    url = raw_url
+    for _ in range(4):
+        if cancel_check:
+            cancel_check()
+        fetched = _fetch_same_host_resource(url, root_target, max_bytes=max_bytes)
+        if cancel_check:
+            cancel_check()
+        if not fetched.get("redirect_blocked") or not fetched.get("location"):
+            return fetched
+        try:
+            candidate = validate_target_url(urljoin(url, fetched["location"]))
+        except WebsiteAuditError:
+            return fetched
+        if candidate["host"] != root_target["host"] or candidate["scheme"] != root_target["scheme"] or candidate["url"] == url:
+            return fetched
+        url = candidate["url"]
+    return fetched
+
+
+def _load_robots_policy(root_target, cancel_check=None):
     robots_url = urlunsplit((root_target["scheme"], root_target["host"], "/robots.txt", "", ""))
-    fetched = _fetch_same_host_resource(robots_url, root_target, max_bytes=512 * 1024)
+    try:
+        fetched = _fetch_following_same_origin(robots_url, root_target, max_bytes=512 * 1024,
+                                               **({"cancel_check": cancel_check} if cancel_check else {}))
+    except WebsiteAuditCancelled:
+        raise
+    except WebsiteAuditError:
+        return {"state": "unavailable_fail_closed", "status": None, "rules": [], "sitemaps": [], "error_code": "robots_unavailable"}
     status = fetched["status"]
     if fetched.get("redirect_blocked") or fetched.get("too_large"):
         return {"state": "unavailable_fail_closed", "status": status, "rules": [], "sitemaps": []}
@@ -968,7 +1121,7 @@ def _parse_sitemap_document(body, max_urls=2000):
     return root_name, locations
 
 
-def _discover_sitemap_urls(root_target, policy, max_documents=3, max_urls=2000):
+def _discover_sitemap_urls(root_target, policy, max_documents=3, max_urls=2000, cancel_check=None):
     base = urlunsplit((root_target["scheme"], root_target["host"], "/", "", ""))
     declared = policy.get("sitemaps") or [urljoin(base, "sitemap.xml")]
     pending = list(declared)
@@ -978,6 +1131,8 @@ def _discover_sitemap_urls(root_target, policy, max_documents=3, max_urls=2000):
     errors = []
     seen_candidates = set()
     while pending and len(documents) < max_documents and len(candidates) < max_urls:
+        if cancel_check:
+            cancel_check()
         raw = pending.pop(0)
         absolute = urljoin(base, raw)
         try:
@@ -992,7 +1147,8 @@ def _discover_sitemap_urls(root_target, policy, max_documents=3, max_urls=2000):
             if not _robots_allows(policy, url):
                 errors.append({"url": url, "reason": "robots_disallowed"})
                 continue
-            fetched = _fetch_same_host_resource(url, root_target, max_bytes=1024 * 1024)
+            fetched = _fetch_following_same_origin(url, root_target, max_bytes=1024 * 1024,
+                                                   **({"cancel_check": cancel_check} if cancel_check else {}))
             if fetched.get("redirect_blocked") or fetched.get("too_large") or not 200 <= fetched["status"] < 300:
                 errors.append({"url": url, "reason": "fetch_unavailable", "http_status": fetched["status"]})
                 continue
@@ -1018,6 +1174,8 @@ def _discover_sitemap_urls(root_target, policy, max_documents=3, max_urls=2000):
                     if normalized_candidate not in seen_candidates:
                         seen_candidates.add(normalized_candidate)
                         candidates.append({"url": normalized_candidate, "from_sitemap": url, "kind": kind})
+        except WebsiteAuditCancelled:
+            raise
         except (WebsiteAuditError, ValueError, ET.ParseError):
             errors.append({"url": absolute[:500], "reason": "invalid_or_unsafe_sitemap"})
     return {"documents": documents, "candidates": candidates, "errors": errors}
@@ -1043,7 +1201,7 @@ def _crawl_page_priority(raw_url):
     return 20
 
 
-def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_callback=None):
+def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_callback=None, cancel_check=None):
     from collections import deque
 
     try:
@@ -1055,14 +1213,20 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
 
     pages = []
     pages_total_estimate = 1
+    deadline = time.monotonic() + 360
+    time_budget_reached = False
 
     def emit_progress(stage, message, percent, current_url=None):
+        if cancel_check:
+            cancel_check()
         if not progress_callback:
             return
         payload = {
             "stage": stage, "message": message,
             "percent": max(0, min(84, int(percent))),
             "pages_completed": sum(1 for item in pages if item.get("status") == "completed"),
+            "pages_failed": sum(1 for item in pages if item.get("status") == "failed"),
+            "pages_attempted": len(pages),
             "pages_total": pages_total_estimate,
         }
         if current_url:
@@ -1075,13 +1239,18 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
     root_target = validate_target_url(raw_url)
     root_host = root_target["host"]
     emit_progress("preparing", "اعتبارسنجی دامنه و آماده‌سازی مرورگر", 3, root_target["url"])
-    robots = _load_robots_policy(root_target)
+    robots = _load_robots_policy(root_target, **({"cancel_check": cancel_check} if cancel_check else {}))
     emit_progress("robots", "بررسی robots.txt و محدوده مجاز خزش", 7, root_target["url"])
     root_url = root_target["url"]
     if not _robots_allows(robots, root_url):
-        raise WebsiteAuditError("robots_disallowed", "The target page is disallowed by its robots.txt policy.", 403)
+        if robots.get("error_code") == "robots_unavailable":
+            raise WebsiteAuditError("robots_unavailable", "فایل robots.txt در دسترس نبود؛ برای رعایت دسترسی سایت، خزش انجام نشد.", 502)
+        if robots.get("state") == "unavailable_fail_closed":
+            raise WebsiteAuditError("robots_unavailable", "فایل robots.txt پاسخ قابل اعتماد نداد؛ برای رعایت دسترسی سایت، خزش انجام نشد.", 502)
+        raise WebsiteAuditError("robots_disallowed", "این وب‌سایت در robots.txt دسترسی خزنده به این صفحه را مسدود کرده است.", 403)
 
-    sitemap = _discover_sitemap_urls(root_target, robots, max_documents=20, max_urls=10000)
+    sitemap = _discover_sitemap_urls(root_target, robots, max_documents=20, max_urls=10000,
+                                     **({"cancel_check": cancel_check} if cancel_check else {}))
     emit_progress("discovery", "کشف صفحات از sitemap و پیوندهای داخلی", 11, root_url)
     queue = deque([root_url])
     queued = {root_url}
@@ -1130,11 +1299,16 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
     emit_progress("crawling", "شروع بررسی صفحات عمومی سایت", 14, root_url)
 
     while queue and len(visited) < max_pages:
+        if cancel_check:
+            cancel_check()
+        if root_inspected and time.monotonic() >= deadline:
+            time_budget_reached = True
+            break
         current_url = queue.popleft()
         if current_url in visited:
             continue
         visited.add(current_url)
-        page_number = sum(1 for item in pages if item.get("status") == "completed") + 1
+        page_number = len(pages) + 1
         emit_progress("crawling", f"در حال بررسی صفحه {page_number} از حدود {pages_total_estimate} صفحه کشف‌شده", 14 + (64 * (page_number - 1) // max(1, pages_total_estimate)), current_url)
         try:
             target = validate_target_url(current_url)
@@ -1144,12 +1318,15 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
                 skipped_robots_disallowed.add(target["url"])
                 continue
             inspection = inspect_website(
-                target["url"], timeout_ms=timeout_ms, capture_screenshots=not root_inspected
+                target["url"], timeout_ms=timeout_ms, capture_screenshots=not root_inspected,
+                **({"cancel_check": cancel_check} if cancel_check else {}),
             )
             result = inspection["result"]
             final = validate_target_url(result.get("final_url") or target["url"])
             if final["host"] != root_host or final["scheme"] != root_target["scheme"]:
                 continue
+            if cancel_check:
+                cancel_check()
             if not root_inspected:
                 root_inspected = True
                 root_page_data = result.get("page_data", {})
@@ -1178,6 +1355,7 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
                 "http_status": status, "title": result.get("title", ""),
                 "finding_count": len(result.get("findings", [])),
                 "status": "failed" if page_failed else "completed",
+                "inspection_mode": result.get("inspection_mode") or page_data.get("inspection_mode") or "browser",
                 **({"error_code": "access_restricted" if access_state.get("detected") else "http_error"} if page_failed else {}),
             })
             for finding in result.get("findings", []):
@@ -1185,7 +1363,7 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
                 item["evidence"]["source_url"] = result.get("final_url") or target["url"]
                 page_findings.append(item)
             completed_count = sum(1 for item in pages if item.get("status") == "completed")
-            emit_progress("crawling", f"بررسی {completed_count} صفحه انجام شد", 14 + (64 * completed_count // max(1, pages_total_estimate)), target["url"])
+            emit_progress("crawling", f"بررسی {completed_count} صفحه انجام شد", 14 + (64 * len(pages) // max(1, pages_total_estimate)), target["url"])
             if (
                 page_failed
                 and not access_state.get("detected")
@@ -1226,6 +1404,8 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
                     else:
                         page_budget_exhausted = True
             queue = deque(sorted(queue, key=lambda item: (0 if item == root_url else 1, _crawl_page_priority(item), item)))
+        except WebsiteAuditCancelled:
+            raise
         except WebsiteAuditError as exc:
             logger.exception("Website page inspection failed (%s)", exc.code)
             pages.append({
@@ -1233,6 +1413,7 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
                 "title": "", "finding_count": 0, "status": "failed",
                 "error_code": exc.code, "error_message": exc.message,
             })
+            emit_progress("crawling", f"بررسی صفحه با خطا مواجه شد؛ ادامهٔ صفحات مجاز", 14 + (64 * len(pages) // max(1, pages_total_estimate)), current_url)
 
     if not root_inspected:
         root_failure = next((item for item in pages if item.get("url") == root_url), {})
@@ -1242,6 +1423,8 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
             502,
         )
 
+    if cancel_check:
+        cancel_check()
     emit_progress("consolidating", "تجمیع شواهد، خطاها و یافته‌های صفحات", 82, root_url)
     observed_at = timezone.now().isoformat()
     unique_findings = []
@@ -1280,6 +1463,7 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
             "title": pages[0]["title"] if pages else "",
             "observed_at": observed_at,
             "page_data": root_page_data,
+            "inspection_mode": root_page_data.get("inspection_mode", "browser"),
             "page_summaries": page_summaries,
             "scope": f"same-host crawl; {len(completed_pages)} pages inspected; max_pages={max_pages}; robots policy applied; passive inspection only",
             "crawl": {
@@ -1289,6 +1473,8 @@ def inspect_website_crawl(raw_url, max_pages=5000, timeout_ms=15000, progress_ca
                 "internal_links_discovered": discovered_link_count,
                 "discovered_urls_total": len(queued),
                 "crawl_limit_reached": bool(queue) or page_budget_exhausted,
+                "time_budget_reached": time_budget_reached,
+                "inspection_modes": {mode: sum(page.get("inspection_mode") == mode for page in pages) for mode in ("static_html", "browser")},
                 "broken_links": broken_links,
                 "pages": pages,
                 "robots": {"state": robots["state"], "http_status": robots["status"]},

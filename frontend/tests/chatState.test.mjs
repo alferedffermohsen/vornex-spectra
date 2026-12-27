@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, mergeModels, modelFromId, modelName, modelSelectable, modelVerificationLabel, nextChatModel, nextImageModel, parseSseFrame, providerForModel, providerStatusMessage, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost } from '../src/chatState.ts';
+import { artifactIntent, chatIdFromPath, chatPath, fallbackImageModels, fallbackModels, formatMessageTime, isChatRoute, isImageModel, isWebsiteAnalysisRequest, mergeModels, modelFromId, modelName, modelSelectable, modelVerificationLabel, nextChatModel, nextImageModel, parseSseFrame, providerForModel, providerStatusMessage, safeSourceUrl, sectionForModel, sortConversations, sourceEvidenceLabel, sourceHost, websiteUrl } from '../src/chatState.ts';
 
 const model = (id, provider, available = true) => ({ id, name: id.toUpperCase(), provider, available, group: 'general' });
 
@@ -152,4 +152,32 @@ test('stored dynamic Grok models can be restored without losing provider identit
   assert.equal(modelFromId('grok-9-preview').thinking_supported, false);
   assert.equal(nextChatModel('grok-9-preview', 'gemini-3.8-flash', fallbackModels), 'grok-9-preview');
   assert.equal(nextImageModel('grok-imagine-image-9', '', fallbackImageModels), 'grok-imagine-image-9');
+});
+
+test('website URLs normalize bare hosts, Persian punctuation and explicit links', () => {
+  assert.equal(websiteUrl('https://alsalibiconnect.com/applications/connect-device-status-permissions.html'), 'https://alsalibiconnect.com/applications/connect-device-status-permissions.html');
+  assert.equal(websiteUrl('example.com'), 'https://example.com/');
+  assert.equal(websiteUrl('لینک:example.com/contact'), 'https://example.com/contact');
+  assert.equal(websiteUrl('این لینک را بررسی کن: (www.example.com/about).'), 'https://www.example.com/about');
+  assert.equal(websiteUrl('«example.com»'), 'https://example.com/');
+  assert.equal(websiteUrl('https://example.com/path?x=1#part'), 'https://example.com/path?x=1#part');
+  assert.equal(websiteUrl('user@example.com'), '');
+  assert.equal(websiteUrl('https://user:pass@example.com'), '');
+  assert.equal(websiteUrl('ftp://example.com'), '');
+});
+
+test('explicit Persian and English website review requests route to the audit', () => {
+  assert.equal(isWebsiteAnalysisRequest('https://example.com'), true);
+  assert.equal(isWebsiteAnalysisRequest('example.com'), true);
+  assert.equal(isWebsiteAnalysisRequest('این سایت را بررسی کن: https://example.com/about'), true);
+  assert.equal(isWebsiteAnalysisRequest('این لینک رو چک کن: example.com'), true);
+  assert.equal(isWebsiteAnalysisRequest('Please audit https://example.com'), true);
+  assert.equal(isWebsiteAnalysisRequest('این لینک را برای من بفرست: https://example.com'), false);
+  assert.equal(isWebsiteAnalysisRequest('سلام'), false);
+});
+
+test('Grok diagnostics are capability-specific and do not hide working chat', () => {
+  const status = { configured: true, catalogue_status: 'partial', chat_catalogue_status: 'available', image_catalogue_status: 'unavailable', catalogue_message: 'فهرست تصویر در دسترس نیست.' };
+  assert.equal(providerStatusMessage(status, 'chat'), '');
+  assert.equal(providerStatusMessage(status, 'image'), 'فهرست تصویر در دسترس نیست.');
 });

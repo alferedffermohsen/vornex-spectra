@@ -36,6 +36,7 @@ async function fetchApi(input: RequestInfo | URL, init: RequestInit) {
   try {
     return await fetch(resolveApiUrl(input), init);
   } catch (error) {
+    if (init.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) throw error;
     if (error instanceof TypeError) {
       throw new Error("ارتباط با سرور برقرار نشد؛ اتصال اینترنت را بررسی کن و دوباره تلاش کن.");
     }

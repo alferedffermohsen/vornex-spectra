@@ -67,6 +67,24 @@ class XAICatalogueTests(SimpleTestCase):
         self.assertEqual(provider.catalogue_diagnostics["catalogue_status"], "partial")
         self.assertEqual(provider.catalogue_diagnostics["catalogue_error"], "endpoint_not_found")
         self.assertIn("مدل‌های شناخته‌شده", provider.catalogue_diagnostics["catalogue_message"])
+        self.assertEqual(provider.catalogue_diagnostics["chat_catalogue_status"], "available")
+        self.assertEqual(provider.catalogue_diagnostics["image_catalogue_status"], "unavailable")
+
+    @patch.dict("os.environ", {"XAI_API_KEY": "test"})
+    @patch("core.ai.providers.xai.XAIProvider._request")
+    def test_generic_catalogue_accepts_strings_and_dated_dynamic_models(self, request):
+        def endpoint(path, **kwargs):
+            if path == "/models":
+                return response({"data": ["grok-9-preview", {"id": "models/grok-4.7-2026-12-23", "aliases": ["grok-4.7", "grok-4.7-latest"], "output_modalities": ["text"]}, {"id": "grok-imagine-image-9", "output_modalities": ["image"]}]})
+            self.fail(path)
+        request.side_effect = endpoint
+        provider = XAIProvider()
+        ids = {item["id"] for item in provider.list_models()}
+        self.assertTrue({"grok-9-preview", "grok-4.7", "grok-4.7-2026-12-23", "grok-imagine-image-9"}.issubset(ids))
+        self.assertNotIn("grok-4.7-latest", ids)
+        self.assertEqual(provider.catalogue_diagnostics["chat_catalogue_status"], "available")
+        self.assertEqual(provider.catalogue_diagnostics["image_catalogue_status"], "available")
+        request.assert_called_once()
 
     @patch.dict("os.environ", {"XAI_API_KEY": "test"})
     @patch("core.ai.providers.xai.XAIProvider._request")
@@ -161,6 +179,17 @@ class XAICatalogueTests(SimpleTestCase):
 
 @override_settings(DEBUG=True)
 class XAICatalogueAPITests(TestCase):
+    @patch.dict("os.environ", {"XAI_API_KEY": "test", "XAI_MODEL": "grok-9-preview", "GEMINI_API_KEY": "test", "GEMINI_MODEL": "gemini-3.8-flash", "OPENAI_API_KEY": "", "AI_DEFAULT_PROVIDER": "gemini"})
+    @patch("core.ai.providers.gemini.genai.Client")
+    @patch("core.ai.providers.gemini.GeminiProvider.list_models", return_value=[])
+    @patch("core.ai.providers.xai.XAIProvider.list_models", return_value=[{"id": "grok-9-preview", "provider": "xai", "available": True}])
+    def test_configured_gemini_remains_default_even_when_xai_model_is_explicit(self, xai, gemini, client):
+        data = self.client.get("/api/ai/models/").json()
+        self.assertEqual(data["default_model"], "gemini-3.8-flash")
+        self.assertTrue(any(item["id"] == "grok-9-preview" for item in data["models"]))
+        configured = next(item for item in data["models"] if item["id"] == "gemini-3.8-flash")
+        self.assertEqual(configured["catalogue_source"], "configured")
+
     @patch.dict("os.environ", {"XAI_API_KEY": "test", "XAI_MODEL": "", "GEMINI_API_KEY": "", "OPENAI_API_KEY": "", "AI_DEFAULT_PROVIDER": "gemini"})
     @patch("core.ai.providers.xai.XAIProvider._request")
     def test_configured_xai_remains_selectable_when_all_catalogue_paths_fail(self, request):

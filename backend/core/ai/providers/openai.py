@@ -91,6 +91,8 @@ class OpenAIProvider(AIProvider):
         payload = {"model": model, "messages": messages, "stream": stream}
         if thinking_supported(self.name, model):
             payload["reasoning_effort"] = "high" if request.thinking_mode else "none"
+        if request.task == "website_opportunity_analysis":
+            payload["response_format"] = {"type": "json_object"}
         return payload
 
     def generate_image(self, prompt, model):

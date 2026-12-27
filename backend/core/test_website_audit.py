@@ -959,3 +959,16 @@ class ScreenshotOptionalCrawlRegressionTests(TestCase):
         self.assertEqual(inspection["result"]["crawl"]["pages_inspected"], 1)
         self.assertEqual(inspection["result"]["crawl"]["pages_failed"], 0)
         self.assertIsNone(inspection["screenshot"])
+
+    @patch("core.website_audit._fetch_same_host_resource")
+    def test_static_fallback_reports_limitations_without_screenshots(self, fetch):
+        from core.website_audit import _inspect_static
+        fetch.return_value = {"status": 200, "headers": {"content-type": "text/html; charset=utf-8"}, "body": b'<html lang="en"><head><title>Example</title></head><body><main><h1>Example</h1><a href="/contact">Contact</a></main></body></html>'}
+        target = validate_target_url("https://93.184.216.34/")
+        inspection = _inspect_static(target, 1000)
+        self.assertEqual(inspection["result"]["inspection_mode"], "static_html")
+        self.assertEqual(inspection["result"]["page_data"]["title"], "Example")
+        self.assertFalse(inspection["result"]["page_data"]["visual_review_available"])
+        self.assertIsNone(inspection["screenshot"])
+        self.assertIsNone(inspection["mobile_screenshot"])
+        self.assertIn("keyboard", inspection["result"]["scope"])

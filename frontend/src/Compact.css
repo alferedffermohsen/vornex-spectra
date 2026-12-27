@@ -1,0 +1,164 @@
+/* Compact controls and viewport-aware welcome layout. */
+html body #root .app-shell .sidebar { width: 240px; flex-basis: 240px; padding: 18px 13px 13px; }
+html body #root .app-shell .spectra-toast { top: 8px; min-width: min(320px, calc(100vw - 28px)); padding: 7px 10px; gap: 8px; border-radius: 10px; font-size: 10px; }
+html body #root .app-shell .spectra-toast > span { flex-basis: 18px; height: 18px; }
+html body #root .app-shell .spectra-toast > span > svg, html body #root .app-shell .spectra-toast > button > svg { width: 14px; height: 14px; }
+html body #root .app-shell .brand { padding-bottom: 19px; }
+html body #root .app-shell .brand-logo { width: 37px; height: 37px; border-radius: 10px !important; }
+html body #root .app-shell .brand b { font-size: 15px; }
+html body #root .app-shell .new-chat { height: 39px; font-size: 12px; }
+html body #root .app-shell .sidebar-audit-button { height: 33px; margin-top: 7px; font-size: 10px; }
+html body #root .app-shell .section-label { margin-top: 18px; }
+html body #root .app-shell .nav-active { height: 37px !important; min-height: 37px !important; font-size: 11px !important; }
+html body #root .app-shell .nav-strategy { font-size: 10px !important; }
+html body #root .app-shell .main-panel > .topbar { height: 54px; min-height: 54px; padding: 0 22px; gap: 10px; }
+html body #root .app-shell .chat-scroll { display: flex; flex-direction: column; align-items: center; }
+html body #root .app-shell .welcome { width: min(780px, calc(100% - 48px)); max-width: 780px; padding: 18px 0 10px; flex: 0 0 auto; margin: auto; }
+html body #root .app-shell .welcome-hero { grid-template-columns: minmax(0, 1fr) 128px; gap: 10px; }
+html body #root .app-shell .welcome .eyebrow { font-size: 9px; letter-spacing: 1.25px; }
+html body #root .app-shell .welcome h1 { font-size: clamp(27px, 3.1vw, 36px); margin: 7px 0 6px; line-height: 1.3; }
+html body #root .app-shell .welcome-description { font-size: 12px; line-height: 1.75; }
+html body #root .app-shell .welcome-caption { margin-top: 7px; font-size: 9px; }
+html body #root .app-shell .welcome-visual { min-height: 115px; }
+html body #root .app-shell .welcome-orb { transform: scale(.75); margin: -12px 0; }
+html body #root .app-shell .welcome-visual-caption { margin-top: 0; font-size: 7px; }
+html body #root .app-shell .welcome-url-tool { gap: 12px; margin: 15px auto 10px; padding: 11px 12px; border-radius: 10px !important; }
+html body #root .app-shell .welcome-url-copy b { font-size: 11px; }
+html body #root .app-shell .welcome-url-copy span { font-size: 9px; }
+html body #root .app-shell .welcome-url-input input, html body #root .app-shell .welcome-url-input button { height: 34px; font-size: 10px; }
+html body #root .app-shell .capabilities { margin: 8px 0 12px; font-size: 9px; gap: 11px; }
+html body #root .app-shell .capabilities span svg { width: 13px; height: 13px; }
+html body #root .app-shell .starter-heading { margin-bottom: 6px; font-size: 11px; }
+html body #root .app-shell .starter-heading small { font-size: 9px; }
+html body #root .app-shell .starter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+html body #root .app-shell .starter-grid button, html body #root .app-shell .starter-grid .starter-search { min-height: 57px; padding: 8px 9px; gap: 8px; border-radius: 9px !important; }
+html body #root .app-shell .starter-icon { width: 29px; height: 29px; border-radius: 8px !important; }
+html body #root .app-shell .starter-icon svg { width: 17px; height: 17px; }
+html body #root .app-shell .starter-copy b { font-size: 11px; margin-bottom: 3px; }
+html body #root .app-shell .starter-copy small { font-size: 9px; line-height: 1.5; }
+html body #root .app-shell .starter-grid button > i { gap: 4px; }
+html body #root .app-shell .starter-grid button > i > svg { width: 15px; height: 15px; }
+html body #root .app-shell .starter-index { font-size: 8px; }
+html body #root .app-shell .welcome-secondary-actions { gap: 5px 12px; margin-top: 8px; }
+html body #root .app-shell .welcome-secondary { font-size: 9px; padding: 2px; }
+html body #root .app-shell .conversation, html body #root .app-shell .composer-area { width: min(780px, calc(100% - 48px)); max-width: 780px; }
+html body #root .app-shell .composer-area { padding: 6px 0 9px; }
+html body #root .app-shell .composer-tools { margin-bottom: 6px; gap: 7px; }
+html body #root .app-shell .composer { min-height: 48px; padding: 6px 8px; gap: 8px; border-radius: 12px !important; }
+html body #root .app-shell .composer textarea { min-height: 28px; font-size: 12px; }
+html body #root .app-shell .attach-button { width: 29px; height: 29px; border-radius: 8px; }
+html body #root .app-shell .attach-button svg { width: 17px; height: 17px; }
+html body #root .app-shell .send-button { width: 34px; height: 34px; }
+html body #root .app-shell .send-button svg { width: 19px; height: 19px; transform: none; }
+html body #root .app-shell .send-button.is-stop { background: #ff9eac !important; color: #2b1720 !important; border: 1px solid #ffc3cc !important; box-shadow: 0 3px 14px #ff78974d !important; }
+html body #root .app-shell .send-button.is-stop:hover { background: #ffc3cc !important; }
+html body #root .app-shell .send-button.is-stop svg { width: 15px; height: 15px; }
+html body #root .app-shell .composer-foot { padding-top: 4px; font-size: 8px; }
+html body #root .app-shell .model-picker { min-height: 29px; padding: 4px 7px; font-size: 9px; }
+html body #root .app-shell .model-picker b { font-size: 9px; }
+html body #root .app-shell .web-toggle, html body #root .app-shell .think-toggle, html body #root .app-shell .image-mode-toggle { min-height: 28px; padding: 4px 6px; font-size: 9px; }
+html body #root .app-shell .web-toggle svg, html body #root .app-shell .think-toggle svg, html body #root .app-shell .image-mode-toggle svg { width: 14px; height: 14px; }
+html body #root .app-shell .audit-progress { width: min(780px, calc(100% - 48px)); flex: 0 0 auto; margin: 8px auto 0; padding: 8px 10px; border-radius: 9px; background: #1b334d !important; border-color: #4b7696 !important; box-shadow: none !important; position: sticky; top: 0; z-index: 2; }
+html body #root .app-shell .audit-progress-heading { font-size: 10px; gap: 8px; }
+html body #root .app-shell .audit-progress-heading b { font-size: 11px; color: #8de6d9; }
+html body #root .app-shell .audit-progress-track { height: 4px; margin: 5px 0; }
+html body #root .app-shell .audit-progress-track i { background: #78e1d2; box-shadow: none; }
+html body #root .app-shell .audit-progress-meta { font-size: 9px; color: #a8c7e1; }
+html body #root .app-shell .audit-progress-url { margin-top: 3px; font-size: 8px; color: #93b9d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html body #root .app-shell .audit-active .welcome { margin: 0 auto auto; padding-top: 10px; }
+html body #root .app-shell .audit-active .welcome-visual { min-height: 82px; }
+html body #root .app-shell .audit-active .welcome-orb { transform: scale(.6); }
+html body #root .app-shell .audit-active .welcome-visual-caption { display: none; }
+html body #root .app-shell .audit-active .welcome-url-tool { margin-top: 10px; }
+@media (max-width: 1000px) {
+  html body #root .app-shell .sidebar { width: 220px; flex-basis: 220px; }
+  html body #root .app-shell .welcome, html body #root .app-shell .conversation, html body #root .app-shell .composer-area, html body #root .app-shell .audit-progress { width: calc(100% - 38px); }
+}
+@media (max-width: 800px) {
+  html body #root .app-shell .sidebar { width: min(270px, 86vw) !important; flex-basis: min(270px, 86vw) !important; }
+}
+@media (max-width: 760px) {
+  html body #root .app-shell .main-panel > .topbar { height: 49px; min-height: 49px; padding: 0 10px; gap: 7px; }
+  html body #root .app-shell .welcome, html body #root .app-shell .conversation, html body #root .app-shell .composer-area, html body #root .app-shell .audit-progress { width: calc(100% - 28px); }
+  html body #root .app-shell .welcome { padding-top: 13px; }
+  html body #root .app-shell .welcome-hero { grid-template-columns: minmax(0, 1fr) 85px; gap: 4px; }
+  html body #root .app-shell .welcome h1 { font-size: 28px; }
+  html body #root .app-shell .welcome-description { font-size: 11px; }
+  html body #root .app-shell .welcome-visual { min-height: 85px; }
+  html body #root .app-shell .welcome-orb { transform: scale(.55); }
+  html body #root .app-shell .welcome-url-tool { margin: 12px auto 8px; padding: 9px; gap: 8px; }
+  html body #root .app-shell .welcome-url-input input, html body #root .app-shell .welcome-url-input button { height: 33px; }
+  html body #root .app-shell .starter-grid button, html body #root .app-shell .starter-grid .starter-search { min-height: 53px; padding: 7px 8px; }
+  html body #root .app-shell .composer-area { padding-bottom: 7px; }
+}
+@media (max-width: 520px) {
+  html body #root .app-shell .welcome-hero { grid-template-columns: minmax(0, 1fr) 58px; }
+  html body #root .app-shell .welcome .eyebrow { font-size: 8px; letter-spacing: .65px; }
+  html body #root .app-shell .welcome h1 { font-size: 25px; margin-top: 6px; }
+  html body #root .app-shell .welcome-description { font-size: 10px; line-height: 1.65; }
+  html body #root .app-shell .welcome-caption { font-size: 8px; margin-top: 5px; }
+  html body #root .app-shell .welcome-visual { min-height: 70px; }
+  html body #root .app-shell .welcome-orb { transform: scale(.43); margin: -22px 0; }
+  html body #root .app-shell .welcome-url-tool { grid-template-columns: 1fr; gap: 6px; }
+  html body #root .app-shell .welcome-url-copy b { font-size: 10px; }
+  html body #root .app-shell .welcome-url-copy span { font-size: 8px; }
+  html body #root .app-shell .welcome-url-input { gap: 5px; }
+  html body #root .app-shell .welcome-url-input input { min-width: 0; }
+  html body #root .app-shell .welcome-url-input button { padding: 0 6px; font-size: 9px; }
+  html body #root .app-shell .starter-copy b { font-size: 10px; }
+  html body #root .app-shell .starter-copy small { font-size: 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  html body #root .app-shell .starter-index { display: none; }
+  html body #root .app-shell .starter-grid button > i { display: none; }
+  html body #root .app-shell .starter-icon { width: 25px; height: 25px; }
+  html body #root .app-shell .starter-icon svg { width: 15px; height: 15px; }
+  html body #root .app-shell .capabilities { margin: 7px 0 9px; font-size: 8px; gap: 8px; }
+  html body #root .app-shell .starter-heading { font-size: 10px; }
+  html body #root .app-shell .starter-heading small { font-size: 8px; }
+  html body #root .app-shell .welcome-secondary { font-size: 8px; }
+  html body #root .app-shell .composer { min-height: 44px; }
+  html body #root .app-shell .composer textarea { font-size: 11px; }
+  html body #root .app-shell .send-button { width: 31px; height: 31px; }
+  html body #root .app-shell .attach-button { width: 27px; height: 27px; }
+  html body #root .app-shell .composer-tools { gap: 4px; }
+  html body #root .app-shell .composer-options { gap: 3px; }
+  html body #root .app-shell .model-picker { gap: 4px; padding: 4px 5px !important; }
+  html body #root .app-shell .model-picker b { max-width: 77px; }
+  html body #root .app-shell .web-toggle, html body #root .app-shell .think-toggle, html body #root .app-shell .image-mode-toggle { padding: 4px 5px !important; font-size: 8px; }
+}
+@media (max-width: 360px) {
+  html body #root .app-shell .composer-tools { flex-wrap: nowrap; }
+  html body #root .app-shell .model-picker-wrap, html body #root .app-shell .model-picker { width: auto; }
+  html body #root .app-shell .model-picker b { max-width: 62px; }
+  html body #root .app-shell .model-picker > span:nth-child(2), html body #root .app-shell .model-picker > i { display: none; }
+  html body #root .app-shell .composer-options { width: auto; justify-content: flex-start; }
+  html body #root .app-shell .welcome h1 { font-size: 22px; }
+}
+@media (max-height: 700px) {
+  html body #root .app-shell .welcome { padding-top: 8px; padding-bottom: 5px; }
+  html body #root .app-shell .welcome-hero { grid-template-columns: minmax(0, 1fr) 55px; }
+  html body #root .app-shell .welcome-visual { min-height: 58px; }
+  html body #root .app-shell .welcome-orb { transform: scale(.38); }
+  html body #root .app-shell .welcome-caption { display: none; }
+  html body #root .app-shell .welcome-url-tool { margin-top: 8px; margin-bottom: 6px; padding: 7px 8px; }
+  html body #root .app-shell .capabilities { margin: 5px 0 7px; }
+  html body #root .app-shell .starter-grid button, html body #root .app-shell .starter-grid .starter-search { min-height: 46px; padding: 6px 7px; }
+  html body #root .app-shell .welcome-secondary-actions { margin-top: 5px; }
+  html body #root .app-shell .audit-progress { margin-top: 5px; padding: 6px 8px; }
+  html body #root .app-shell .audit-active .welcome-visual { min-height: 48px; }
+  html body #root .app-shell .audit-active .welcome-orb { transform: scale(.33); }
+}
+@media (max-height: 620px) {
+  html body #root .app-shell .welcome-hero { grid-template-columns: minmax(0, 1fr); }
+  html body #root .app-shell .welcome-visual, html body #root .app-shell .welcome-caption { display: none; }
+  html body #root .app-shell .welcome-description { line-height: 1.5; }
+  html body #root .app-shell .welcome-url-copy span { display: none; }
+  html body #root .app-shell .welcome-url-tool { margin: 6px auto; padding: 6px 8px; }
+  html body #root .app-shell .capabilities { margin: 4px 0 6px; }
+  html body #root .app-shell .starter-grid button, html body #root .app-shell .starter-grid .starter-search { min-height: 44px; }
+  html body #root .app-shell .welcome-secondary-actions { margin-top: 4px; }
+  html body #root .app-shell .audit-active .welcome { padding-top: 6px; padding-bottom: 3px; }
+  html body #root .app-shell .audit-active .welcome .eyebrow, html body #root .app-shell .audit-active .welcome-description, html body #root .app-shell .audit-active .capabilities { display: none; }
+  html body #root .app-shell .audit-active .welcome h1 { margin: 0 0 4px; }
+  html body #root .app-shell .audit-active .welcome-url-tool { margin: 5px auto; }
+  html body #root .app-shell .audit-active .welcome-secondary-actions { margin-top: 3px; }
+}

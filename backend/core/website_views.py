@@ -13,7 +13,8 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from core.models import Prospect, ProspectEvidence, ProspectFinding, WebsiteAudit
-from core.website_audit import WebsiteAuditError, inspect_website, inspect_website_crawl, validate_target_url
+from core.website_audit import WebsiteAuditCancelled, WebsiteAuditError, inspect_website, inspect_website_crawl, validate_target_url
+from core.ai.operations import OperationControl, cancel_operation, operation_id, owner_for, register_operation
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
@@ -106,13 +107,26 @@ def website_audits(request):
         response["Retry-After"] = "15"
         return response
 
+    try:
+        token = operation_id(payload.get("operation_id")) or uuid.uuid4()
+        register_operation(token, owner_for(request))
+        if WebsiteAudit.objects.filter(id=token).exists():
+            _BROWSER_AUDIT_SLOTS.release()
+            return _error("audit_id_conflict", 409)
+    except ValueError as exc:
+        _BROWSER_AUDIT_SLOTS.release()
+        return _error(str(exc), 400 if str(exc) == "invalid_operation_id" else 404)
     audit = WebsiteAudit.objects.create(
-        owner=request.user if request.user.is_authenticated else None,
+        id=token, owner=request.user if request.user.is_authenticated else None,
         prospect=prospect, submitted_url=target["url"],
         status=WebsiteAudit.Status.RUNNING, started_at=timezone.now(),
     )
+    control = OperationControl(token, owner_for(request))
+    def check_cancelled():
+        if control.check(force=True) or not WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).exists():
+            raise WebsiteAuditCancelled()
     try:
-        inspection = inspect_website(target["url"])
+        inspection = inspect_website(target["url"], cancel_check=check_cancelled)
         result = inspection["result"]
         audit.final_url = result["final_url"]
         audit.http_status = result["http_status"]
@@ -122,7 +136,8 @@ def website_audits(request):
         audit.completed_at = timezone.now()
         if not WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).exists():
             return _error("audit_not_found", 404)
-        audit.screenshot.save(f"{audit.id}.jpg", ContentFile(inspection["screenshot"]), save=False)
+        if inspection.get("screenshot"):
+            audit.screenshot.save(f"{audit.id}.jpg", ContentFile(inspection["screenshot"]), save=False)
         if inspection.get("mobile_screenshot"):
             audit.mobile_screenshot.save(
                 f"{audit.id}-mobile.jpg", ContentFile(inspection["mobile_screenshot"]), save=False
@@ -133,7 +148,19 @@ def website_audits(request):
             if audit.mobile_screenshot:
                 audit.mobile_screenshot.delete(save=False)
             return _error("audit_not_found", 404)
-        audit.save(force_update=True)
+        check_cancelled()
+        changed = WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).update(
+            final_url=audit.final_url, http_status=audit.http_status, page_title=audit.page_title,
+            result=audit.result, status=audit.status, completed_at=audit.completed_at,
+            screenshot=audit.screenshot.name, mobile_screenshot=audit.mobile_screenshot.name,
+            updated_at=timezone.now(),
+        )
+        if not changed:
+            if audit.screenshot:
+                audit.screenshot.delete(save=False)
+            if audit.mobile_screenshot:
+                audit.mobile_screenshot.delete(save=False)
+            return _error("audit_cancelled", 409) if WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.CANCELLED).exists() else _error("audit_not_found", 404)
 
         if prospect:
             observed_at = timezone.datetime.fromisoformat(result["observed_at"])
@@ -159,20 +186,35 @@ def website_audits(request):
                     confidence=Decimal(str(finding["confidence"])),
                 )
         return JsonResponse(_audit_json(audit, include_result=True), status=201)
+    except WebsiteAuditCancelled:
+        _mark_audit_cancelled(audit.id)
+        return _error("audit_cancelled", 409)
     except WebsiteAuditError as exc:
         audit.status = WebsiteAudit.Status.FAILED
         audit.error_code = exc.code
         audit.completed_at = timezone.now()
-        WebsiteAudit.objects.filter(id=audit.id).update(status=audit.status, error_code=audit.error_code, completed_at=audit.completed_at, updated_at=timezone.now())
+        WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).update(status=audit.status, error_code=audit.error_code, completed_at=audit.completed_at, updated_at=timezone.now())
         return _error({"code": exc.code, "message": exc.message}, exc.status)
     except Exception:
         audit.status = WebsiteAudit.Status.FAILED
         audit.error_code = "inspection_failed"
         audit.completed_at = timezone.now()
-        WebsiteAudit.objects.filter(id=audit.id).update(status=audit.status, error_code=audit.error_code, completed_at=audit.completed_at, updated_at=timezone.now())
+        WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).update(status=audit.status, error_code=audit.error_code, completed_at=audit.completed_at, updated_at=timezone.now())
         return _error({"code": "inspection_failed", "message": "Website inspection could not be completed."}, 502)
     finally:
         _BROWSER_AUDIT_SLOTS.release()
+
+
+def _mark_audit_cancelled(audit_id):
+    audit = WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).first()
+    if not audit:
+        return
+    progress = dict(audit.progress or {})
+    progress.update({"stage": "cancelled", "message": "بررسی سایت به درخواست شما متوقف شد.", "error_code": "audit_cancelled"})
+    WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).update(
+        status=WebsiteAudit.Status.CANCELLED, error_code="audit_cancelled", progress=progress,
+        completed_at=timezone.now(), updated_at=timezone.now(),
+    )
 
 
 def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
@@ -186,8 +228,14 @@ def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
         def persist_progress(payload):
             WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).update(progress=payload)
 
+        control = OperationControl(audit_id, audit.owner)
+        def check_cancelled():
+            if control.check(force=True) or not WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).exists():
+                raise WebsiteAuditCancelled()
+
         persist_progress({"stage":"starting","message":"آماده‌سازی بررسی سایت","percent":2,"pages_completed":0,"pages_total":max_pages})
-        inspection=inspect_website_crawl(target_url,max_pages=max_pages,progress_callback=persist_progress)
+        check_cancelled()
+        inspection=inspect_website_crawl(target_url,max_pages=max_pages,progress_callback=persist_progress,cancel_check=check_cancelled)
         result=inspection["result"]
         if not WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).exists():
             return
@@ -235,15 +283,17 @@ def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
                         confidence=Decimal(str(finding["confidence"])),
                     )
         WebsiteAudit.objects.filter(id=audit_id).update(progress=audit.progress)
+    except WebsiteAuditCancelled:
+        _mark_audit_cancelled(audit_id)
     except WebsiteAuditError as exc:
         logger.exception("Website crawl failed for audit %s (%s)",audit_id,exc.code)
-        WebsiteAudit.objects.filter(id=audit_id).update(
+        WebsiteAudit.objects.filter(id=audit_id,status=WebsiteAudit.Status.RUNNING).update(
             status=WebsiteAudit.Status.FAILED,error_code=exc.code,completed_at=timezone.now(),
             progress={"stage":"failed","message":exc.message,"percent":100,"error_code":exc.code},
         )
     except Exception:
         logger.exception("Website crawl failed for audit %s",audit_id)
-        WebsiteAudit.objects.filter(id=audit_id).update(
+        WebsiteAudit.objects.filter(id=audit_id,status=WebsiteAudit.Status.RUNNING).update(
             status=WebsiteAudit.Status.FAILED,error_code="crawl_failed",completed_at=timezone.now(),
             progress={"stage":"failed","message":"بررسی سایت با خطای داخلی متوقف شد","percent":100},
         )
@@ -291,7 +341,21 @@ def website_audit_crawl(request):
         response["Retry-After"]="15"
         return response
 
+    try:
+        token = operation_id(payload.get("operation_id"))
+        if token:
+            register_operation(token, owner_for(request))
+            if WebsiteAudit.objects.filter(id=token).exists():
+                _BROWSER_AUDIT_SLOTS.release()
+                return _error("audit_id_conflict", 409)
+    except ValueError as exc:
+        _BROWSER_AUDIT_SLOTS.release()
+        return _error(str(exc), 400 if str(exc) == "invalid_operation_id" else 404)
+    if not token:
+        token = uuid.uuid4()
+        register_operation(token, owner_for(request))
     audit=WebsiteAudit.objects.create(
+        id=token,
         owner=request.user if request.user.is_authenticated else None,
         prospect=prospect,submitted_url=target["url"],status=WebsiteAudit.Status.RUNNING,
         started_at=timezone.now(),
@@ -310,6 +374,21 @@ def website_audit_crawl(request):
         logger.exception("Could not start website audit worker %s",audit.id)
         return _error({"code":"worker_start_failed","message":"اجرای بررسی سایت آغاز نشد."},503)
     return JsonResponse(_audit_json(audit),status=202)
+
+
+@require_http_methods(["POST"])
+def website_audit_cancel(request, audit_id):
+    if not settings.DEBUG and not request.user.is_authenticated:
+        return _error("authentication_required", 401)
+    audit = WebsiteAudit.objects.filter(id=audit_id, **_owner_filter(request)).first()
+    if not audit:
+        return _error("audit_not_found", 404)
+    if not cancel_operation(audit_id, owner_for(request)):
+        return _error("audit_not_found", 404)
+    if audit.status == WebsiteAudit.Status.RUNNING:
+        _mark_audit_cancelled(audit_id)
+        audit.refresh_from_db()
+    return JsonResponse(_audit_json(audit))
 
 
 @require_http_methods(["GET", "DELETE"])
@@ -349,6 +428,7 @@ if settings.DEBUG:
     website_audits = csrf_exempt(website_audits)
     website_audit_crawl = csrf_exempt(website_audit_crawl)
     website_audit_detail = csrf_exempt(website_audit_detail)
+    website_audit_cancel = csrf_exempt(website_audit_cancel)
 
 
 def _sanitize_export_value(value):

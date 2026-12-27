@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -78,21 +79,42 @@ class XAIProvider(AIProvider):
             raise ValueError("invalid_catalogue_response")
         ids = set()
         for item in raw:
-            if not isinstance(item, dict):
+            if isinstance(item, str):
+                model_id, aliases, output = item, [], []
+            elif isinstance(item, dict):
+                model_id = item.get("id") or item.get("model") or item.get("name")
+                aliases = item.get("aliases") if isinstance(item.get("aliases"), list) else []
+                output = item.get("output_modalities") or item.get("modalities") or []
+            else:
                 continue
-            model_id = item.get("id") or item.get("model") or item.get("name")
             if not isinstance(model_id, str):
                 continue
             model_id = model_id.strip().lower()
-            aliases = item.get("aliases") if isinstance(item.get("aliases"), list) else []
-            candidates = [model_id] if model_id.startswith("grok-") else [alias.strip().lower() for alias in aliases if isinstance(alias, str) and alias.strip().lower().startswith("grok-")]
-            output = item.get("output_modalities")
+            if not model_id:
+                continue
+            if model_id.startswith("models/"):
+                model_id = model_id.removeprefix("models/")
+            aliases = [alias.strip().lower().removeprefix("models/") for alias in aliases if isinstance(alias, str) and alias.strip().lower().removeprefix("models/").startswith("grok-")]
+            candidates = [model_id] if model_id.startswith("grok-") else []
+            if model_id.startswith("grok-"):
+                # Keep stable aliases for dated IDs, but avoid redundant -latest entries.
+                base = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model_id)
+                if base != model_id:
+                    candidates.extend(alias for alias in aliases if alias == base or (not alias.endswith("-latest") and alias.startswith(base + "-")))
+            else:
+                candidates.extend(alias for alias in aliases if not alias.endswith("-latest") or alias.removesuffix("-latest") not in aliases)
+            if isinstance(output, str):
+                output = [output]
+            if isinstance(output, list):
+                output = {str(value).lower() for value in output if isinstance(value, str)}
+            else:
+                output = set()
             for candidate in candidates:
                 if not (chat_model("xai", candidate) or image_model("xai", candidate)):
                     continue
-                if capability == "chat" and (not chat_model("xai", candidate) or (isinstance(output, list) and output and "text" not in output)):
+                if capability == "chat" and (not chat_model("xai", candidate) or (output and not output.intersection({"text", "output_text"}))):
                     continue
-                if capability == "image" and (not image_model("xai", candidate) or (isinstance(output, list) and output and "image" not in output)):
+                if capability == "image" and (not image_model("xai", candidate) or (output and not output.intersection({"image", "output_image"}))):
                     continue
                 ids.add(candidate)
         return ids
@@ -124,18 +146,24 @@ class XAIProvider(AIProvider):
         if not self.is_configured():
             self.catalogue_diagnostics = {"catalogue_status": "not_configured", "catalogue_error": "", "catalogue_message": "", "catalogue_sources": []}
             return []
-        ids, generic_error = self._catalogue("/models")
-        sources = ["models"] if ids else []
-        errors = {"models": generic_error} if generic_error else {}
-        missing = []
-        if not any(chat_model(self.name, model) for model in ids):
-            missing.append(("chat", "/language-models"))
-        if not any(image_model(self.name, model) for model in ids):
-            missing.append(("image", "/image-generation-models"))
-        if missing:
-            with ThreadPoolExecutor(max_workers=len(missing)) as executor:
-                results = list(executor.map(lambda item: self._catalogue(item[1], item[0]), missing))
-            for (capability, path), (items, error) in zip(missing, results):
+        ids, sources, errors = set(), [], {}
+        generic, generic_error = self._catalogue("/models")
+        if generic:
+            ids.update(generic)
+            sources.append("models")
+        if generic_error:
+            errors["models"] = generic_error
+        chat = any(chat_model(self.name, model) for model in ids)
+        images = any(image_model(self.name, model) for model in ids)
+        endpoints = []
+        if not chat:
+            endpoints.append(("chat", "/language-models"))
+        if not images:
+            endpoints.append(("image", "/image-generation-models"))
+        if endpoints:
+            with ThreadPoolExecutor(max_workers=len(endpoints)) as executor:
+                results = list(executor.map(lambda item: self._catalogue(item[1], item[0]), endpoints))
+            for (capability, path), (items, error) in zip(endpoints, results):
                 if items:
                     ids.update(items)
                     sources.append(path.lstrip("/"))
@@ -152,8 +180,13 @@ class XAIProvider(AIProvider):
             error = next((code for code in priority if code in relevant), "no_models" if not ids else "")
         if status == "available":
             error = ""
+        message = self.CATALOGUE_MESSAGES.get(error, "")
+        if status == "partial" and chat and not images and error == "endpoint_not_found":
+            message = "فهرست گفت‌وگوی Grok در دسترس است؛ فهرست تصویر موقتاً در دسترس نیست و مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند."
         self.catalogue_diagnostics = {"catalogue_status": status, "catalogue_error": error,
-                                      "catalogue_message": self.CATALOGUE_MESSAGES.get(error, ""), "catalogue_sources": sources}
+                                      "catalogue_message": message, "catalogue_sources": sources,
+                                      "chat_catalogue_status": "available" if chat else "unavailable",
+                                      "image_catalogue_status": "available" if images else "unavailable"}
         if not ids:
             logger.warning("xAI model catalogue unavailable: %s", error)
         elif status == "partial":

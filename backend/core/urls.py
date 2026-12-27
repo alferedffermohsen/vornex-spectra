@@ -2,7 +2,7 @@ from django.urls import path, include
 from .views import health
 from .auth_views import auth_session, auth_login, auth_logout
 from .prospect_views import prospect_source_policy, prospect_import_preview, prospect_import_commit, prospects, prospect_detail, prospect_evidence, prospect_insights, prospect_insight_suggestions, prospect_insight_suggestion_review, prospect_findings, prospect_outreach, prospect_interactions, prospect_outcomes, prospect_opportunity_score
-from .website_views import website_audits, website_audit_crawl, website_audit_detail, website_audit_screenshot, website_audit_export
+from .website_views import website_audits, website_audit_crawl, website_audit_detail, website_audit_screenshot, website_audit_export, website_audit_cancel
 from .ai_analysis_views import analyze_website_audit
 from .strategy_views import strategy_memories, strategy_memory_detail, outcome_analytics
 from .owner_profile_views import owner_profile
@@ -17,6 +17,7 @@ urlpatterns = [
     path("audits/", website_audits, name="website-audits"),
     path("audits/crawl/", website_audit_crawl, name="website-audit-crawl"),
     path("audits/<uuid:audit_id>/", website_audit_detail, name="website-audit-detail"),
+    path("audits/<uuid:audit_id>/cancel/", website_audit_cancel, name="website-audit-cancel"),
     path("audits/<uuid:audit_id>/screenshot/", website_audit_screenshot, name="website-audit-screenshot"),
     path("audits/<uuid:audit_id>/analyze/", analyze_website_audit, name="website-audit-ai-analysis"),
     path("audits/<uuid:audit_id>/export/", website_audit_export, name="website-audit-export"),

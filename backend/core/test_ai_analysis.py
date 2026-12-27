@@ -103,6 +103,8 @@ class WebsiteAIAnalysisTests(TestCase):
         self.assertEqual(len(payload["opportunities"]), 1)
         self.assertEqual(payload["opportunities"][0]["finding_indexes"], [0])
         self.assertEqual(payload["model"], "gemini-3.8-flash")
+        self.assertEqual(payload["visual_review_status"], "unavailable")
+        self.assertIn("اسکرین‌شات در این نوبت در دسترس نبود", payload["visual_scope"])
         self.assertEqual(payload["opportunities"][0]["effort"], "low")
         self.assertEqual(payload["opportunities"][0]["priority_reason"], "This blocks the page's primary hierarchy.")
         self.assertIn("commercial impact remains uncertain", payload["opportunities"][0]["confidence_reason"])
