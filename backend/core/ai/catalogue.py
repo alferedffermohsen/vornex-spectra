@@ -63,7 +63,7 @@ GEMINI_FREE_TIER = frozenset({"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3
 GEMINI_PAID = frozenset({"gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"})
 OPENAI_KNOWN_PAID = frozenset(model_id for model_id, _, _ in CANDIDATES["openai"])
 XAI_KNOWN_PAID = frozenset(model_id for model_id, _, _ in CANDIDATES["xai"])
-XAI_THINK_MODELS = frozenset({"grok-4.7", "grok-4.6", "grok-4.3"})
+XAI_THINK_MODELS = frozenset({"grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3"})
 XAI_IMAGE_MODELS = frozenset(model_id for model_id, _ in IMAGE_MODELS["xai"])
 IMAGE_IDS = frozenset(model_id for candidates in IMAGE_MODELS.values() for model_id, _ in candidates)
 
@@ -110,9 +110,10 @@ def pricing_for(provider, model_id):
 
 
 def thinking_supported(provider, model_id):
+    xai_base = re.sub(r"-(?:latest|\d{4}-\d{2}-\d{2})$", "", model_id or "")
     return ((provider == "gemini" and model_id in GEMINI_FREE_TIER)
             or (provider == "openai" and model_id == "gpt-6-luna")
-            or (provider == "xai" and model_id in XAI_THINK_MODELS))
+            or (provider == "xai" and xai_base in XAI_THINK_MODELS))
 
 
 def model_allowed(item):

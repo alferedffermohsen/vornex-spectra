@@ -4,6 +4,7 @@ import logging
 import os
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from ..base import AIProvider
 from ..catalogue import chat_model, group_for, image_model, model_allowed, model_metadata, preferred_rank, thinking_supported
@@ -17,12 +18,25 @@ logger = logging.getLogger(__name__)
 class XAIProvider(AIProvider):
     name = "xai"
     API = "https://api.x.ai/v1"
+    DEFAULT_MODEL = "grok-4.7"
+    CATALOGUE_MESSAGES = {
+        "authentication_failed": "xAI دسترسی را تأیید نکرد؛ ممکن است سطح دسترسی حساب یا شبکهٔ سرور محدود باشد.",
+        "rate_limited": "محدودیت درخواست یا اعتبار xAI فعال است؛ کمی بعد دوباره تلاش کن.",
+        "endpoint_not_found": "مسیر فهرست مدل‌های xAI در دسترس نیست؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
+        "invalid_response": "پاسخ فهرست xAI معتبر نبود؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
+        "connection_failed": "ارتباط با فهرست xAI برقرار نشد یا زمان آن تمام شد؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
+        "no_models": "xAI مدلی برای این بخش برنگرداند؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
+        "provider_error": "فهرست زندهٔ xAI در دسترس نیست؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
+    }
 
     def __init__(self):
         self.api_key = os.getenv("XAI_API_KEY", "").strip()
-        self.model = os.getenv("XAI_MODEL", "").strip()
+        configured_model = os.getenv("XAI_MODEL", "").strip()
+        self.explicit_model = bool(configured_model)
+        self.model = configured_model or self.DEFAULT_MODEL
         self.timeout = int(os.getenv("XAI_HTTP_TIMEOUT_SECONDS", "90"))
         self.last_stream_model = self.model
+        self.catalogue_diagnostics = {}
 
     def is_configured(self):
         return bool(self.api_key)
@@ -40,30 +54,112 @@ class XAIProvider(AIProvider):
         except urllib.error.HTTPError as exc:
             logger.warning("xAI API failed: status=%s", exc.code)
             if exc.code in (401, 403):
-                raise ProviderAuthenticationError("احراز هویت xAI انجام نشد؛ کلید و دسترسی مدل را بررسی کن.") from exc
-            if exc.code == 429:
-                raise ProviderRateLimitError("محدودیت درخواست یا اعتبار xAI فعال شده است.") from exc
-            if exc.code == 404:
-                raise ProviderRequestError("این مدل Grok برای کلید فعلی در دسترس نیست.") from exc
-            if exc.code >= 500:
-                raise ProviderUnavailableError("سرویس xAI موقتاً در دسترس نیست.") from exc
-            raise ProviderRequestError("xAI درخواست را نپذیرفت (HTTP %s)." % exc.code) from exc
+                error = ProviderAuthenticationError("xAI دسترسی را تأیید نکرد (HTTP %s)؛ ممکن است سطح دسترسی حساب یا شبکهٔ سرور محدود باشد." % exc.code)
+            elif exc.code == 429:
+                error = ProviderRateLimitError("محدودیت درخواست یا اعتبار xAI فعال شده است.")
+            elif exc.code == 404:
+                error = ProviderRequestError("مسیر یا مدل درخواستی در xAI پیدا نشد (HTTP 404).")
+            elif exc.code >= 500:
+                error = ProviderUnavailableError("سرویس xAI موقتاً در دسترس نیست.")
+            else:
+                error = ProviderRequestError("xAI درخواست را نپذیرفت (HTTP %s)." % exc.code)
+            error.status_code = exc.code
+            raise error from exc
         except (TimeoutError, OSError) as exc:
             raise ProviderUnavailableError("ارتباط با xAI برقرار نشد یا زمان آن تمام شد.") from exc
 
+    @staticmethod
+    def _catalogue_ids(payload, capability=None):
+        if isinstance(payload, dict):
+            raw = payload.get("models") if isinstance(payload.get("models"), list) else payload.get("data")
+        else:
+            raw = payload
+        if not isinstance(raw, list):
+            raise ValueError("invalid_catalogue_response")
+        ids = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            model_id = item.get("id") or item.get("model") or item.get("name")
+            if not isinstance(model_id, str):
+                continue
+            model_id = model_id.strip().lower()
+            aliases = item.get("aliases") if isinstance(item.get("aliases"), list) else []
+            candidates = [model_id] if model_id.startswith("grok-") else [alias.strip().lower() for alias in aliases if isinstance(alias, str) and alias.strip().lower().startswith("grok-")]
+            output = item.get("output_modalities")
+            for candidate in candidates:
+                if not (chat_model("xai", candidate) or image_model("xai", candidate)):
+                    continue
+                if capability == "chat" and (not chat_model("xai", candidate) or (isinstance(output, list) and output and "text" not in output)):
+                    continue
+                if capability == "image" and (not image_model("xai", candidate) or (isinstance(output, list) and output and "image" not in output)):
+                    continue
+                ids.add(candidate)
+        return ids
+
+    @staticmethod
+    def _catalogue_error(exc):
+        status = getattr(exc, "status_code", None) or getattr(getattr(exc, "__cause__", None), "code", None)
+        if isinstance(exc, ProviderAuthenticationError) or status in (401, 403):
+            return "authentication_failed"
+        if isinstance(exc, ProviderRateLimitError) or status == 429:
+            return "rate_limited"
+        if status == 404:
+            return "endpoint_not_found"
+        if isinstance(exc, (ValueError, TypeError)) or isinstance(exc, ProviderRequestError) and status in (400, 422):
+            return "invalid_response"
+        if isinstance(exc, (TimeoutError, OSError, ProviderUnavailableError)):
+            return "connection_failed" if not status else "provider_error"
+        return "provider_error"
+
+    def _catalogue(self, path, capability=None):
+        try:
+            with self._request(path, timeout=max(1, min(self.timeout, 5))) as response:
+                payload = json.load(response)
+            return self._catalogue_ids(payload, capability), None
+        except Exception as exc:
+            return set(), self._catalogue_error(exc)
+
     def list_models(self):
         if not self.is_configured():
+            self.catalogue_diagnostics = {"catalogue_status": "not_configured", "catalogue_error": "", "catalogue_message": "", "catalogue_sources": []}
             return []
-        try:
-            with self._request("/models", timeout=min(self.timeout, 8)) as response:
-                raw = json.load(response).get("data", [])
-            ids = [item.get("id", "") for item in raw if isinstance(item, dict) and (chat_model(self.name, item.get("id")) or image_model(self.name, item.get("id")))]
-            ids.sort(key=lambda model: preferred_rank(self.name, model))
-            return [dict(model_metadata(self.name, model, group=group_for(self.name, model)), availability="catalogue_listed")
-                    for model in dict.fromkeys(ids)]
-        except Exception:
-            logger.warning("Could not retrieve the xAI live model catalogue.")
-            return []
+        ids, generic_error = self._catalogue("/models")
+        sources = ["models"] if ids else []
+        errors = {"models": generic_error} if generic_error else {}
+        missing = []
+        if not any(chat_model(self.name, model) for model in ids):
+            missing.append(("chat", "/language-models"))
+        if not any(image_model(self.name, model) for model in ids):
+            missing.append(("image", "/image-generation-models"))
+        if missing:
+            with ThreadPoolExecutor(max_workers=len(missing)) as executor:
+                results = list(executor.map(lambda item: self._catalogue(item[1], item[0]), missing))
+            for (capability, path), (items, error) in zip(missing, results):
+                if items:
+                    ids.update(items)
+                    sources.append(path.lstrip("/"))
+                if error:
+                    errors[capability] = error
+        chat = any(chat_model(self.name, model) for model in ids)
+        images = any(image_model(self.name, model) for model in ids)
+        status = "available" if chat and images else "partial" if ids else "unavailable"
+        priority = ("authentication_failed", "rate_limited", "connection_failed", "provider_error", "endpoint_not_found", "invalid_response")
+        if status == "partial":
+            error = errors.get("chat" if not chat else "image") or "no_models"
+        else:
+            relevant = list(errors.values())
+            error = next((code for code in priority if code in relevant), "no_models" if not ids else "")
+        if status == "available":
+            error = ""
+        self.catalogue_diagnostics = {"catalogue_status": status, "catalogue_error": error,
+                                      "catalogue_message": self.CATALOGUE_MESSAGES.get(error, ""), "catalogue_sources": sources}
+        if not ids:
+            logger.warning("xAI model catalogue unavailable: %s", error)
+        elif status == "partial":
+            logger.info("xAI model catalogue partially available: %s", error)
+        return [dict(model_metadata(self.name, model, group=group_for(self.name, model)), availability="catalogue_listed")
+                for model in sorted(ids, key=lambda model: preferred_rank(self.name, model))]
 
     @staticmethod
     def _content(request):
@@ -90,19 +186,60 @@ class XAIProvider(AIProvider):
         messages.append({"role": "user", "content": self._content(request)})
         payload = {"model": model, "input": messages, "stream": stream, "store": False}
         if thinking_supported(self.name, model):
-            payload["reasoning"] = {"effort": "high" if request.thinking_mode else "low"}
+            base = model.split("-latest")[0]
+            effort = ("medium" if base.startswith("grok-4.3") else "high") if request.thinking_mode else "low"
+            payload["reasoning"] = {"effort": effort}
         if request.task == "website_opportunity_analysis":
             payload["text"] = {"format": {"type": "json_object"}}
         return payload
 
     @staticmethod
     def _visible_text(data):
-        for item in data.get("output", []) if isinstance(data, dict) else []:
+        if not isinstance(data, dict):
+            return
+        output = data.get("output") if isinstance(data.get("output"), list) else []
+        found = False
+        for item in output:
             if not isinstance(item, dict) or item.get("type") != "message":
                 continue
-            for part in item.get("content", []) or []:
+            parts = item.get("content") if isinstance(item.get("content"), list) else []
+            for part in parts:
                 if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                    found = True
                     yield part["text"]
+        if not found and isinstance(data.get("output_text"), str):
+            yield data["output_text"]
+
+    @staticmethod
+    def _stream_events(response):
+        event_type = ""
+        data_lines = []
+        for raw in response:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", "replace")
+            if not isinstance(raw, str):
+                continue
+            line = raw.rstrip("\r\n")
+            if not line:
+                if data_lines:
+                    try:
+                        event = json.loads("\n".join(data_lines))
+                        if isinstance(event, dict):
+                            yield event.get("type") or event_type, event
+                    except (ValueError, TypeError):
+                        pass
+                event_type, data_lines = "", []
+            elif line.startswith("event:"):
+                event_type = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            try:
+                event = json.loads("\n".join(data_lines))
+                if isinstance(event, dict):
+                    yield event.get("type") or event_type, event
+            except (ValueError, TypeError):
+                pass
 
     def generate_image(self, prompt, model):
         if not self.is_configured():
@@ -127,11 +264,11 @@ class XAIProvider(AIProvider):
             raise ProviderRequestError("این مدل Grok برای گفتگو پشتیبانی نمی‌شود.")
         with self._request("/responses", payload) as response:
             data = json.load(response)
-        usage = data.get("usage") or {}
+        usage = data.get("usage") if isinstance(data, dict) and isinstance(data.get("usage"), dict) else {}
         return AIResponse(text="".join(self._visible_text(data)), provider=self.name,
-                          model=data.get("model", request.model or self.model),
+                          model=(data.get("model") if isinstance(data, dict) else None) or payload["model"],
                           input_tokens=usage.get("input_tokens", 0), output_tokens=usage.get("output_tokens", 0),
-                          total_tokens=usage.get("total_tokens", 0), request_id=data.get("id"))
+                          total_tokens=usage.get("total_tokens", 0), request_id=data.get("id") if isinstance(data, dict) else None)
 
     def generate_stream(self, request):
         if not self.is_configured():
@@ -141,34 +278,12 @@ class XAIProvider(AIProvider):
             raise ProviderRequestError("این مدل Grok برای گفتگو پشتیبانی نمی‌شود.")
         self.last_stream_model = payload["model"]
         with self._request("/responses", payload, stream=True) as response:
-            event_type = ""
-            data_lines = []
-            for raw in response:
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                if not line:
-                    if data_lines:
-                        try:
-                            event = json.loads("\n".join(data_lines))
-                        except ValueError:
-                            event = {}
-                        kind = event.get("type") or event_type
-                        if kind == "error" or kind == "response.failed":
-                            raise ProviderUnavailableError("پاسخ xAI با خطا متوقف شد.")
-                        if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
-                            yield event["delta"]
-                        if kind in {"response.completed", "response.incomplete"} and isinstance(event.get("response"), dict):
-                            self.last_stream_model = event["response"].get("model") or self.last_stream_model
-                        if kind == "response.completed":
-                            return
-                    event_type, data_lines = "", []
-                elif line.startswith("event:"):
-                    event_type = line[6:].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip())
-            if data_lines:
-                try:
-                    event = json.loads("\n".join(data_lines))
-                    if event.get("type") == "response.output_text.delta" and isinstance(event.get("delta"), str):
-                        yield event["delta"]
-                except ValueError:
-                    pass
+            for kind, event in self._stream_events(response):
+                if kind in {"error", "response.failed"}:
+                    raise ProviderUnavailableError("پاسخ xAI با خطا متوقف شد.")
+                if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                    yield event["delta"]
+                if kind in {"response.completed", "response.incomplete"} and isinstance(event.get("response"), dict):
+                    self.last_stream_model = event["response"].get("model") or self.last_stream_model
+                if kind == "response.completed":
+                    return

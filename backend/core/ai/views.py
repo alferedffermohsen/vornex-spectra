@@ -241,6 +241,18 @@ def _selectable_models(router, live=None):
         item = {**model_metadata(provider, item["id"]), **item}
         if chat_model(provider, item["id"]) and model_allowed(item):
             result.append(item)
+    if "xai" in getattr(router, "registry", {}):
+        provider = router._provider("xai")
+        if provider and provider.is_configured():
+            known = {item["id"] for item in result}
+            if not any(item.get("provider") == "xai" for item in result):
+                result.extend(item for item in candidate_models("xai", True) if item["id"] not in known)
+                known.update(item["id"] for item in result)
+            explicit = getattr(provider, "explicit_model", False)
+            model = getattr(provider, "model", "")
+            if explicit and isinstance(model, str) and chat_model("xai", model) and model not in known:
+                result.insert(0, {**model_metadata("xai", model, group=group_for("xai", model)), "catalogue_source": "configured",
+                                  "verification_status": "configured", "availability": "configured"})
     return result
 
 
@@ -254,13 +266,39 @@ def _configured_chat_provider(router, model):
     return provider
 
 
+def _resolve_chat_selection(payload, conversation, router):
+    selected = payload["model"]
+    image_id = _image_request(payload, conversation)
+    model = "" if image_id else selected or (conversation.selected_model if conversation and chat_model(provider_for_model(conversation.selected_model), conversation.selected_model) else "")
+    if not selected and model and not _configured_chat_provider(router, model) and not image_id:
+        model = ""
+    if not model and not image_id:
+        model = _default_model(router, _selectable_models(router))
+    kind = "image" if image_id else artifact_intent(payload["prompt"])
+    if not model and not kind:
+        return image_id, model, None, False, kind, "no_configured_models"
+    if model and not chat_model(provider_for_model(model), model):
+        return image_id, model, None, False, kind, "model_not_available"
+    provider = _configured_chat_provider(router, model) if model else None
+    if model and not provider:
+        if not kind:
+            return image_id, model, None, False, kind, "ai_not_configured"
+        model = ""
+    thinking = bool(model and payload["thinking_mode"] and thinking_supported(provider_for_model(model), model))
+    return image_id, model, provider, thinking, kind, ""
+
+
 def _default_model(router, models):
     preferred_provider = router._provider(router.default_provider)
     preferred = getattr(preferred_provider, "model", "") if preferred_provider else ""
-    return preferred if any(item["id"] == preferred for item in models) else next(
-        (item["id"] for item in models if item.get("group") == "recommended"),
-        models[0]["id"] if models else "",
-    )
+    if any(item["id"] == preferred for item in models):
+        return preferred
+    if "xai" in getattr(router, "registry", {}):
+        xai = router._provider("xai")
+        explicit = getattr(xai, "explicit_model", False) if xai and xai.is_configured() else False
+        if explicit and any(item["id"] == getattr(xai, "model", "") for item in models):
+            return xai.model
+    return next((item["id"] for item in models if item.get("group") == "recommended"), models[0]["id"] if models else "")
 
 
 def _image_models(live):
@@ -348,14 +386,24 @@ def ai_models(request):
     models = _selectable_models(router, live)
     default = _default_model(router, models)
     image_models = _image_models(live)
-    provider_names = dict.fromkeys((*CANDIDATES, *router.registry))
+    registry = getattr(router, "registry", {})
+    provider_names = dict.fromkeys((*CANDIDATES, *registry))
+    diagnostics = getattr(router, "catalogue_diagnostics", {})
+    if not isinstance(diagnostics, dict):
+        diagnostics = {}
     providers = {}
     for name in provider_names:
-        provider = router._provider(name) if name in router.registry else None
+        provider = router._provider(name) if name in registry else None
         configured = bool(provider and provider.is_configured())
-        live_count = sum(1 for item in live if isinstance(item, dict) and (item.get("provider") or provider_for_model(item.get("id"))) == name and not image_model(name, item.get("id")))
+        provider_live = [item for item in live if isinstance(item, dict) and (item.get("provider") or provider_for_model(item.get("id"))) == name]
+        live_count = sum(1 for item in provider_live if not image_model(name, item.get("id")))
+        image_count = sum(1 for item in provider_live if image_model(name, item.get("id")))
+        state = diagnostics.get(name) if isinstance(diagnostics.get(name), dict) else {}
         providers[name] = {"configured": configured, "selectable_models": sum(1 for item in models if item.get("provider") == name),
-                           "catalogue_models": live_count, "catalogue_status": "available" if live_count else "unavailable" if configured else "not_configured"}
+                           "catalogue_models": live_count, "image_catalogue_models": image_count,
+                           "catalogue_status": state.get("catalogue_status") or ("available" if live_count else "unavailable" if configured else "not_configured"),
+                           "catalogue_error": state.get("catalogue_error", ""), "catalogue_message": state.get("catalogue_message", ""),
+                           "catalogue_sources": state.get("catalogue_sources", [])}
     selectable_ids = {item["id"] for item in models}
     catalogue = {item["id"]: item for name, state in providers.items() for item in candidate_models(name, state["configured"])
                  if item["id"] not in selectable_ids}
@@ -379,7 +427,8 @@ def ai_models(request):
         "models": models,
         "catalogue": list(catalogue.values()),
         "image_models": image_models,
-        "catalog_status": "api_key_catalogue" if models else ("catalogue_unavailable" if any(p["configured"] for p in providers.values()) else "no_configured_models"),
+        "catalog_status": ("api_key_catalogue" if any(item.get("catalogue_source") == "live_api" for item in models) else
+                           "catalogue_fallback" if models else "catalogue_unavailable" if any(p["configured"] for p in providers.values()) else "no_configured_models"),
         "providers": providers,
         "capabilities": {"chat": {"available": bool(models) or any(p["configured"] for p in providers.values())}, "search": search_capability(),
                          "thinking": {"available": any(item.get("thinking_supported") for item in models)}, **_capabilities()},
@@ -625,7 +674,6 @@ def ai_chat(request):
         return JsonResponse({"error": str(exc)}, status=400)
     prompt = payload["prompt"]
     conversation_id = payload["conversation_id"]
-    selected_model = payload["model"]
     uploads = request.FILES.getlist("files")
     if not prompt and not uploads:
         return JsonResponse({"error": "prompt_required"}, status=400)
@@ -641,23 +689,11 @@ def ai_chat(request):
         if conversation_id and not conversation:
             return JsonResponse({"error": "conversation_not_found"}, status=404)
         router = AIRouter()
-        image_id = _image_request(payload, conversation)
-        model = "" if image_id else selected_model or (conversation.selected_model if conversation and chat_model(provider_for_model(conversation.selected_model), conversation.selected_model) else "")
-        if not selected_model and model and not _configured_chat_provider(router, model) and not image_id:
-            model = ""
-        if not model and not image_id:
-            model = _default_model(router, _selectable_models(router))
-        artifact_kind = "image" if image_id else artifact_intent(prompt)
-        if not model and not artifact_kind:
-            return JsonResponse({"error": "no_configured_models"}, status=503)
-        if model and not chat_model(provider_for_model(model), model):
-            return JsonResponse({"error": "model_not_available"}, status=400)
-        provider = _configured_chat_provider(router, model) if model else None
-        if model and not provider:
-            if not artifact_kind:
-                return JsonResponse({"error": "ai_not_configured", "detail": "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
-            model = ""
-        thinking_mode = bool(model and payload["thinking_mode"] and thinking_supported(provider_for_model(model), model))
+        image_id, model, provider, thinking_mode, artifact_kind, selection_error = _resolve_chat_selection(payload, conversation, router)
+        if selection_error:
+            if selection_error == "ai_not_configured":
+                return JsonResponse({"error": selection_error, "detail": "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
+            return JsonResponse({"error": selection_error}, status=400 if selection_error == "model_not_available" else 503)
 
         all_attachments, attachment_notes = _attachment_context(conversation, uploads, current_attachments)
         user_text = prompt or "Please analyze the attached file(s)."
@@ -740,7 +776,6 @@ def ai_chat_stream(request):
         return JsonResponse({"error": str(exc)}, status=400)
     prompt = payload["prompt"]
     conversation_id = payload["conversation_id"]
-    selected_model = payload["model"]
     uploads = request.FILES.getlist("files")
     if not prompt and not uploads:
         return JsonResponse({"error": "prompt_required"}, status=400)
@@ -752,23 +787,11 @@ def ai_chat_stream(request):
         if conversation_id and not conversation:
             return JsonResponse({"error": "conversation_not_found"}, status=404)
         router = AIRouter()
-        image_id = _image_request(payload, conversation)
-        model = "" if image_id else selected_model or (conversation.selected_model if conversation and chat_model(provider_for_model(conversation.selected_model), conversation.selected_model) else "")
-        if not selected_model and model and not _configured_chat_provider(router, model) and not image_id:
-            model = ""
-        if not model and not image_id:
-            model = _default_model(router, _selectable_models(router))
-        artifact_kind = "image" if image_id else artifact_intent(prompt)
-        if not model and not artifact_kind:
-            return JsonResponse({"error": "no_configured_models"}, status=503)
-        if model and not chat_model(provider_for_model(model), model):
-            return JsonResponse({"error": "model_not_available"}, status=400)
-        provider = _configured_chat_provider(router, model) if model else None
-        if model and not provider:
-            if not artifact_kind:
-                return JsonResponse({"error": "ai_not_configured", "detail": "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
-            model = ""
-        thinking_mode = bool(model and payload["thinking_mode"] and thinking_supported(provider_for_model(model), model))
+        image_id, model, provider, thinking_mode, artifact_kind, selection_error = _resolve_chat_selection(payload, conversation, router)
+        if selection_error:
+            if selection_error == "ai_not_configured":
+                return JsonResponse({"error": selection_error, "detail": "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
+            return JsonResponse({"error": selection_error}, status=400 if selection_error == "model_not_available" else 503)
         all_attachments, attachment_notes = _attachment_context(conversation, uploads, current_attachments)
         user_text = prompt or "Please analyze the attached file(s)."
         if conversation is None:

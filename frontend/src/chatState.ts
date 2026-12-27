@@ -5,6 +5,8 @@ export type FileItem = { id: string; name: string; mime_type: string; size: numb
 export type Message = { id: string; role: 'user' | 'assistant'; text: string; files?: string[]; model?: string; provider?: string; created_at?: string; sources?: Source[]; search_info?: SearchInfo; thinking_mode?: boolean; artifacts?: Artifact[]; file_items?: FileItem[] }
 export type Model = { id: string; name: string; provider: string; group: 'recommended' | 'reasoning' | 'fast' | 'general'; capability?: string; available?: boolean; verification_status?: string; pricing?: string; pricing_url?: string; pricing_verified?: boolean; availability?: string; catalogue_source?: string; thinking_supported?: boolean; account_entitlement?: boolean }
 export type Conversation = { id: string; title: string; model: string; provider?: string; pinned?: boolean; updated_at?: string; created_at?: string }
+export type ProviderStatus = { configured: boolean; catalogue_status?: string; catalogue_error?: string; catalogue_message?: string; catalogue_sources?: string[]; selectable_models?: number; catalogue_models?: number; image_catalogue_models?: number }
+export type ProviderStatuses = Record<string, ProviderStatus>
 
 const fallback = (id: string, name: string, provider: string, group: Model['group'], pricing = 'paid_api', thinking = false): Model => ({
   id, name, provider, group, capability: 'chat', available: true, pricing, pricing_verified: true,
@@ -30,7 +32,7 @@ export const fallbackModels: Model[] = [
   fallback('gpt-6.3-astra', 'GPT-6.3 Astra', 'openai', 'general'),
   fallback('grok-4.7', 'Grok 4.7', 'xai', 'recommended', 'paid_api', true),
   fallback('grok-4.6', 'Grok 4.6', 'xai', 'reasoning', 'paid_api', true),
-  fallback('grok-4.5', 'Grok 4.5', 'xai', 'general'),
+  fallback('grok-4.5', 'Grok 4.5', 'xai', 'general', 'paid_api', true),
   fallback('grok-4.3', 'Grok 4.3', 'xai', 'fast', 'paid_api', true),
 ]
 
@@ -65,11 +67,15 @@ export function modelSelectable(item: Model): boolean {
 
 export function mergeModels(live: Model[] = [], catalogue: Model[] = []): Model[] {
   const merged = new Map<string, Model>()
-  for (const item of [...live, ...catalogue]) {
-    if (!item?.id) continue
-    const previous = merged.get(item.id)
-    if (!previous || (previous.catalogue_source === 'curated_candidate' && item.catalogue_source !== 'curated_candidate')) {
-      merged.set(item.id, { ...previous, ...item, available: true, capability: isImageModel(item) ? 'image' : 'chat' })
+  const priority = (item: Model) => item.catalogue_source === 'live_api' ? 3 : item.catalogue_source === 'configured' ? 2 : item.catalogue_source === 'curated_candidate' ? 1 : 0
+  for (const [index, items] of [live, catalogue].entries()) {
+    for (const raw of items) {
+      if (!raw?.id || typeof raw.id !== 'string') continue
+      const item = { ...raw, catalogue_source: raw.catalogue_source || (index === 0 ? 'live_api' : 'curated_candidate') }
+      const previous = merged.get(item.id)
+      if (!previous || priority(item) > priority(previous)) {
+        merged.set(item.id, { ...previous, ...item, available: true, capability: isImageModel(item) ? 'image' : 'chat' })
+      }
     }
   }
   return [...merged.values()]
@@ -85,20 +91,39 @@ export function sectionForModel(model: string): 'gemini' | 'openai' | 'xai' | 'i
 
 export function nextChatModel(selected: string, preferred: string, items: Model[]): string {
   const chat = items.filter(item => !isImageModel(item) && modelSelectable(item))
-  if (chat.some(item => item.id === selected)) return selected
+  if (chat.some(item => item.id === selected) || (modelFromId(selected) && !isImageModel(selected))) return selected
   if (chat.some(item => item.id === preferred)) return preferred
   return chat[0]?.id || ''
 }
 
 export function nextImageModel(selected: string, preferred: string, items: Model[]): string {
   const images = items.filter(item => isImageModel(item) && modelSelectable(item))
-  if (images.some(item => item.id === selected)) return selected
+  if (images.some(item => item.id === selected) || (modelFromId(selected) && isImageModel(selected))) return selected
   if (images.some(item => item.id === preferred)) return preferred
   return images[0]?.id || ''
 }
 
 export function modelName(model: string, items: Model[]): string {
   return items.find(item => item.id === model)?.name || model || 'انتخاب مدل'
+}
+
+export function modelFromId(id: string): Model | null {
+  if (!/^(?:gemini-|gpt-|dall-e-|chatgpt-image-|grok-)/.test(id)) return null
+  const known = [...fallbackModels, ...fallbackImageModels].find(item => item.id === id)
+  if (known) return known
+  const provider = providerForModel(id)
+  const name = provider === 'xai' ? 'Grok ' + id.replace(/^grok-/, '') : provider === 'openai' ? 'GPT ' + id.replace(/^gpt-/, '') : id.replace(/-/g, ' ')
+  const thinking = provider === 'xai' && /^grok-4\.(3|5|6|7)(?:-(?:latest|\d{4}-\d{2}-\d{2}))?$/.test(id)
+  return { id, name, provider, group: 'general', capability: isImageModel(id) ? 'image' : 'chat', available: true, catalogue_source: 'curated_candidate', thinking_supported: thinking }
+}
+
+export function providerStatusMessage(status?: ProviderStatus): string {
+  if (!status) return ''
+  if (status.catalogue_message) return status.catalogue_message
+  if (status.configured === false || status.catalogue_status === 'not_configured') return 'کلید این ارائه‌دهنده در بک‌اند تنظیم نشده است.'
+  if (status.catalogue_status === 'partial') return 'بخشی از فهرست زنده در دسترس است؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.'
+  if (status.catalogue_status === 'unavailable') return 'فهرست زنده در دسترس نیست؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.'
+  return ''
 }
 
 export function modelVerificationLabel(_item: Model): string {

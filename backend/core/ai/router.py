@@ -17,10 +17,14 @@ class AIRouter:
         self.default_provider = default_provider or os.getenv("AI_DEFAULT_PROVIDER", "gemini")
         configured = os.getenv("AI_FALLBACK_PROVIDERS", "")
         self.fallbacks = fallbacks if fallbacks is not None else [x.strip() for x in configured.split(",") if x.strip()]
+        self._instances = {}
+        self.catalogue_diagnostics = {}
 
     def _provider(self, name):
-        factory = self.registry.get(name)
-        return (factory() if callable(factory) else factory) if factory is not None else None
+        if name not in self._instances:
+            factory = self.registry.get(name)
+            self._instances[name] = (factory() if callable(factory) else factory) if factory is not None else None
+        return self._instances[name]
 
     def provider_name_for_model(self, model):
         if not model:
@@ -48,17 +52,27 @@ class AIRouter:
             try:
                 provider = self._provider(name)
                 if not provider or not provider.is_configured():
-                    return []
-                return [item for item in provider.list_models() if isinstance(item, dict) and isinstance(item.get("id"), str)
-                        and item["id"] and item.get("available", True) is not False]
+                    return [], {"catalogue_status": "not_configured", "catalogue_error": "", "catalogue_message": "", "catalogue_sources": []}
+                models = [item for item in provider.list_models() if isinstance(item, dict) and isinstance(item.get("id"), str)
+                          and item["id"] and item.get("available", True) is not False]
+                diagnostics = getattr(provider, "catalogue_diagnostics", {})
+                if not isinstance(diagnostics, dict) or not diagnostics:
+                    diagnostics = {"catalogue_status": "available" if models else "unavailable", "catalogue_error": "" if models else "provider_error",
+                                   "catalogue_message": "" if models else "فهرست زندهٔ این ارائه‌دهنده در دسترس نیست؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
+                                   "catalogue_sources": ["models"] if models else []}
+                return models, diagnostics
             except Exception:
                 logger.exception("Could not load models for provider %s", name)
-                return []
+                return [], {"catalogue_status": "unavailable", "catalogue_error": "provider_error",
+                            "catalogue_message": "فهرست زندهٔ این ارائه‌دهنده در دسترس نیست؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.", "catalogue_sources": []}
 
         if not self.registry:
+            self.catalogue_diagnostics = {}
             return []
         with ThreadPoolExecutor(max_workers=min(len(self.registry), 3)) as executor:
-            return [item for items in executor.map(load, self.registry) for item in items]
+            results = list(executor.map(load, self.registry))
+        self.catalogue_diagnostics = {name: diagnostics for name, (_, diagnostics) in zip(self.registry, results)}
+        return [item for items, _ in results for item in items]
 
     def generate(self, request):
         selected_name = self.provider_name_for_model(request.model) if request.model else None
@@ -96,5 +110,6 @@ class AIRouter:
 
     def status(self):
         return {"default_provider": self.default_provider, "fallback_providers": self.fallbacks,
-                "providers": {name: {"configured": bool((provider := self._provider(name)) and provider.is_configured())}
+                "providers": {name: {"configured": bool((provider := self._provider(name)) and provider.is_configured()),
+                                     **(self.catalogue_diagnostics.get(name) or {"catalogue_status": "not_checked" if provider and provider.is_configured() else "not_configured"})}
                               for name in self.registry}}
