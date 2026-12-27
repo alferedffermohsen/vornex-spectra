@@ -22,6 +22,7 @@ class XAIProvider(AIProvider):
     DEFAULT_MODEL = "grok-4.7"
     CATALOGUE_MESSAGES = {
         "authentication_failed": "xAI دسترسی را تأیید نکرد؛ ممکن است سطح دسترسی حساب یا شبکهٔ سرور محدود باشد.",
+        "network_blocked": "درخواست فهرست Grok با پاسخ HTML رد شد؛ ممکن است شبکهٔ سرور یا لایهٔ دسترسی مسیر را محدود کرده باشد. اعتبار کلید تأیید نشد؛ مدل‌های شناخته‌شده قابل انتخاب‌اند.",
         "rate_limited": "محدودیت درخواست یا اعتبار xAI فعال است؛ کمی بعد دوباره تلاش کن.",
         "endpoint_not_found": "مسیر فهرست مدل‌های xAI در دسترس نیست؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
         "invalid_response": "پاسخ فهرست xAI معتبر نبود؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.",
@@ -44,18 +45,34 @@ class XAIProvider(AIProvider):
 
     def _request(self, path, payload=None, stream=False, timeout=None):
         data = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+        headers = {"Authorization": "Bearer " + self.api_key, "Accept": "text/event-stream" if stream else "application/json",
+                   "User-Agent": "VORNEX-SPECTRA/1.0"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
-            self.API + path, data=data,
-            headers={"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json",
-                     "Accept": "text/event-stream" if stream else "application/json"},
-            method="POST" if payload is not None else "GET",
+            self.API + path, data=data, headers=headers, method="POST" if payload is not None else "GET",
         )
         try:
             return urllib.request.urlopen(request, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as exc:
             logger.warning("xAI API failed: status=%s", exc.code)
             if exc.code in (401, 403):
+                html = False
+                if exc.code == 403:
+                    headers = getattr(exc, "headers", None) or {}
+                    content_type = (headers.get("Content-Type") or headers.get("content-type") or "").lower()
+                    html = "text/html" in content_type or "application/xhtml" in content_type
+                    if not html:
+                        try:
+                            sample = exc.read(512)
+                            if isinstance(sample, bytes):
+                                sample = sample.decode("utf-8", "replace")
+                            html = isinstance(sample, str) and bool(re.search(r"<\s*(?:!doctype\s+html|html|head)\b", sample, re.I))
+                        except (OSError, ValueError, AttributeError):
+                            pass
                 error = ProviderAuthenticationError("xAI دسترسی را تأیید نکرد (HTTP %s)؛ ممکن است سطح دسترسی حساب یا شبکهٔ سرور محدود باشد." % exc.code)
+                if html:
+                    error.catalogue_code = "network_blocked"
             elif exc.code == 429:
                 error = ProviderRateLimitError("محدودیت درخواست یا اعتبار xAI فعال شده است.")
             elif exc.code == 404:
@@ -65,6 +82,10 @@ class XAIProvider(AIProvider):
             else:
                 error = ProviderRequestError("xAI درخواست را نپذیرفت (HTTP %s)." % exc.code)
             error.status_code = exc.code
+            try:
+                exc.close()
+            except (AttributeError, OSError):
+                pass
             raise error from exc
         except (TimeoutError, OSError) as exc:
             raise ProviderUnavailableError("ارتباط با xAI برقرار نشد یا زمان آن تمام شد.") from exc
@@ -120,8 +141,15 @@ class XAIProvider(AIProvider):
         return ids
 
     @staticmethod
-    def _catalogue_error(exc):
-        status = getattr(exc, "status_code", None) or getattr(getattr(exc, "__cause__", None), "code", None)
+    def _http_status(exc):
+        status = getattr(exc, "status_code", None) or getattr(exc, "status", None) or getattr(exc, "code", None) or getattr(getattr(exc, "__cause__", None), "code", None)
+        return status if isinstance(status, int) and 100 <= status <= 599 else None
+
+    @classmethod
+    def _catalogue_error(cls, exc):
+        status = cls._http_status(exc)
+        if getattr(exc, "catalogue_code", None) == "network_blocked":
+            return "network_blocked"
         if isinstance(exc, ProviderAuthenticationError) or status in (401, 403):
             return "authentication_failed"
         if isinstance(exc, ProviderRateLimitError) or status == 429:
@@ -137,17 +165,19 @@ class XAIProvider(AIProvider):
     def _catalogue(self, path, capability=None):
         try:
             with self._request(path, timeout=max(1, min(self.timeout, 5))) as response:
+                status = self._http_status(response) or 200
                 payload = json.load(response)
-            return self._catalogue_ids(payload, capability), None
+            return self._catalogue_ids(payload, capability), None, status
         except Exception as exc:
-            return set(), self._catalogue_error(exc)
+            return set(), self._catalogue_error(exc), self._http_status(exc)
 
     def list_models(self):
         if not self.is_configured():
             self.catalogue_diagnostics = {"catalogue_status": "not_configured", "catalogue_error": "", "catalogue_message": "", "catalogue_sources": []}
             return []
-        ids, sources, errors = set(), [], {}
-        generic, generic_error = self._catalogue("/models")
+        ids, sources, errors, endpoint_states = set(), [], {}, {}
+        generic, generic_error, generic_status = self._catalogue("/models")
+        endpoint_states["models"] = {"http_status": generic_status, "error": generic_error or ""}
         if generic:
             ids.update(generic)
             sources.append("models")
@@ -163,7 +193,8 @@ class XAIProvider(AIProvider):
         if endpoints:
             with ThreadPoolExecutor(max_workers=len(endpoints)) as executor:
                 results = list(executor.map(lambda item: self._catalogue(item[1], item[0]), endpoints))
-            for (capability, path), (items, error) in zip(endpoints, results):
+            for (capability, path), (items, error, http_status) in zip(endpoints, results):
+                endpoint_states[capability] = {"http_status": http_status, "error": error or ""}
                 if items:
                     ids.update(items)
                     sources.append(path.lstrip("/"))
@@ -172,7 +203,7 @@ class XAIProvider(AIProvider):
         chat = any(chat_model(self.name, model) for model in ids)
         images = any(image_model(self.name, model) for model in ids)
         status = "available" if chat and images else "partial" if ids else "unavailable"
-        priority = ("authentication_failed", "rate_limited", "connection_failed", "provider_error", "endpoint_not_found", "invalid_response")
+        priority = ("authentication_failed", "network_blocked", "rate_limited", "connection_failed", "provider_error", "endpoint_not_found", "invalid_response")
         if status == "partial":
             error = errors.get("chat" if not chat else "image") or "no_models"
         else:
@@ -180,11 +211,16 @@ class XAIProvider(AIProvider):
             error = next((code for code in priority if code in relevant), "no_models" if not ids else "")
         if status == "available":
             error = ""
+        matching = [state.get("http_status") for state in endpoint_states.values() if state.get("error") == error and state.get("http_status")]
+        http_status = matching[0] if matching else None
         message = self.CATALOGUE_MESSAGES.get(error, "")
+        if message and http_status:
+            message = f"{message} (HTTP {http_status})"
         if status == "partial" and chat and not images and error == "endpoint_not_found":
             message = "فهرست گفت‌وگوی Grok در دسترس است؛ فهرست تصویر موقتاً در دسترس نیست و مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند."
         self.catalogue_diagnostics = {"catalogue_status": status, "catalogue_error": error,
                                       "catalogue_message": message, "catalogue_sources": sources,
+                                      "catalogue_http_status": http_status, "catalogue_endpoints": endpoint_states,
                                       "chat_catalogue_status": "available" if chat else "unavailable",
                                       "image_catalogue_status": "available" if images else "unavailable"}
         if not ids:

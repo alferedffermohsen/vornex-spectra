@@ -421,6 +421,8 @@ def ai_models(request):
                            "catalogue_status": state.get("catalogue_status") or ("available" if live_count else "unavailable" if configured else "not_configured"),
                            "catalogue_error": state.get("catalogue_error", ""), "catalogue_message": state.get("catalogue_message", ""),
                            "catalogue_sources": state.get("catalogue_sources", []),
+                           **({"catalogue_http_status": state["catalogue_http_status"]} if "catalogue_http_status" in state else {}),
+                           **({"catalogue_endpoints": state["catalogue_endpoints"]} if "catalogue_endpoints" in state else {}),
                            "chat_catalogue_status": state.get("chat_catalogue_status", ""),
                            "image_catalogue_status": state.get("image_catalogue_status", "")}
     selectable_ids = {item["id"] for item in models}

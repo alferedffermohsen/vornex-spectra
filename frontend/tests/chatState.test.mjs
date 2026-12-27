@@ -181,3 +181,10 @@ test('Grok diagnostics are capability-specific and do not hide working chat', ()
   assert.equal(providerStatusMessage(status, 'chat'), '');
   assert.equal(providerStatusMessage(status, 'image'), 'فهرست تصویر در دسترس نیست.');
 });
+
+test('Grok network diagnostics preserve HTTP status without claiming an invalid key', () => {
+  const status = { configured: true, catalogue_status: 'unavailable', catalogue_error: 'network_blocked', catalogue_http_status: 403, catalogue_message: 'پاسخ HTML از شبکه؛ اعتبار کلید تأیید نشد (HTTP 403).' };
+  assert.equal(providerStatusMessage(status, 'chat'), status.catalogue_message);
+  assert.match(providerStatusMessage(status, 'chat'), /HTTP 403/);
+  assert.doesNotMatch(providerStatusMessage(status, 'chat'), /کلید.*نامعتبر/);
+});
