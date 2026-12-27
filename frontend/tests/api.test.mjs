@@ -30,7 +30,7 @@ test('keeps project preview deployments on their own origin', async t => {
 test('fetches a missing CSRF token before a mutation', async t => {
   const { apiFetch } = await client(t);
   const fetch = t.mock.method(globalThis, 'fetch', async (url) => url === session ? json({ csrf_token: 'fresh' }) : json({ ok: true }));
-  await apiFetch('/api/prospects/', { method: 'POST', body: '{}' });
+  await apiFetch('/api/personalization/', { method: 'PATCH', body: '{}' });
   assert.equal(fetch.mock.callCount(), 2);
   assert.equal(fetch.mock.calls[0].arguments[0], session);
   assert.equal(fetch.mock.calls[1].arguments[1].headers.get('X-CSRFToken'), 'fresh');
@@ -46,10 +46,10 @@ test('uses the rotated token returned by login and logout', async t => {
   });
   await apiFetch(session);
   await apiFetch('/api/auth/login/', { method: 'POST', body: '{}' });
-  await apiFetch('/api/prospects/', { method: 'POST', body: '{}' });
+  await apiFetch('/api/personalization/', { method: 'PATCH', body: '{}' });
   assert.equal(fetch.mock.calls[2].arguments[1].headers.get('X-CSRFToken'), 'after-login');
   await apiFetch('/api/auth/logout/', { method: 'POST' });
-  await apiFetch('/api/prospects/', { method: 'POST', body: '{}' });
+  await apiFetch('/api/personalization/', { method: 'PATCH', body: '{}' });
   assert.equal(fetch.mock.calls[4].arguments[1].headers.get('X-CSRFToken'), 'after-logout');
 });
 
@@ -61,7 +61,7 @@ test('refreshes and retries once for CSRF failures only', async t => {
     attempts += 1;
     return attempts === 1 ? json({ error: 'csrf_failed' }, 403) : json({ ok: true });
   });
-  const response = await apiFetch('/api/prospects/', { method: 'POST', body: '{}' });
+  const response = await apiFetch('/api/personalization/', { method: 'PATCH', body: '{}' });
   assert.equal(response.status, 200);
   assert.equal(fetch.mock.callCount(), 4);
   assert.equal(fetch.mock.calls[3].arguments[1].headers.get('X-CSRFToken'), 'refreshed');
@@ -70,7 +70,7 @@ test('refreshes and retries once for CSRF failures only', async t => {
 test('does not retry permission failures', async t => {
   const { apiFetch } = await client(t);
   const fetch = t.mock.method(globalThis, 'fetch', async url => url === session ? json({ csrf_token: 'token' }) : json({ error: 'authentication_required' }, 403));
-  const response = await apiFetch('/api/prospects/', { method: 'POST', body: '{}' });
+  const response = await apiFetch('/api/personalization/', { method: 'PATCH', body: '{}' });
   assert.equal(response.status, 403);
   assert.equal(fetch.mock.callCount(), 2);
 });
