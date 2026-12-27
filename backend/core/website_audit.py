@@ -657,7 +657,7 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                 return {"result": result, "screenshot": None, "mobile_screenshot": None}
             if cancel_check:
                 cancel_check()
-            page_data = page.evaluate(r"""
+            page_data = page.evaluate(r"""() => {
               const text = (value) => (value || '').trim();
               const images = [...document.images];
               const buttons = [...document.querySelectorAll('button,[role="button"]')];
@@ -932,10 +932,14 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
         if cancel_check:
             cancel_check()
         message = str(exc).lower()
-        if _browser_unavailable(exc) or any(value in message for value in ("net::", "timeout", "navigation", "execution context", "target closed")):
+        if _browser_unavailable(exc) or any(value in message for value in ("net::", "timeout", "navigation", "execution context", "target closed", "syntaxerror", "referenceerror", "typeerror", "evaluation failed")):
+            if any(value in message for value in ("syntaxerror", "referenceerror", "typeerror", "evaluation failed")):
+                logger.warning("Website browser DOM evaluation failed; trying public HTML (%s).", type(exc).__name__)
             return _inspect_static(target, timeout_ms, cancel_check)
+        logger.warning("Website browser inspection failed (%s).", type(exc).__name__)
         raise WebsiteAuditError("browser_inspection_failed", "مرورگر نتوانست بررسی صفحه را کامل کند.", 502) from exc
     except Exception as exc:
+        logger.exception("Website inspection failed unexpectedly (%s).", type(exc).__name__)
         raise WebsiteAuditError("inspection_failed", "The website inspection failed unexpectedly.", 502) from exc
     finally:
         if browser is not None:

@@ -175,6 +175,51 @@ class XAICatalogueTests(SimpleTestCase):
             provider._request("/models")
         self.assertEqual(caught.exception.status_code, 403)
         self.assertNotIn("secret-token", str(caught.exception))
+        self.assertEqual(urlopen.call_args.args[0].get_header("User-agent"), "VORNEX-SPECTRA/1.0")
+        self.assertIsNone(urlopen.call_args.args[0].get_header("Content-type"))
+
+    @patch.dict("os.environ", {"XAI_API_KEY": "test"})
+    @patch("core.ai.providers.xai.urllib.request.urlopen")
+    def test_html_403_is_distinguished_from_a_json_access_denial_without_exposing_body(self, urlopen):
+        def denied(request, **kwargs):
+            raise urllib.error.HTTPError("https://example.invalid", 403, "Forbidden", {"Content-Type": "text/html"}, io.BytesIO(b"<!DOCTYPE html><html>secret-token</html>"))
+        urlopen.side_effect = denied
+        provider = XAIProvider()
+        self.assertEqual(provider.list_models(), [])
+        self.assertEqual(provider.catalogue_diagnostics["catalogue_error"], "network_blocked")
+        self.assertEqual(provider.catalogue_diagnostics["catalogue_http_status"], 403)
+        self.assertIn("HTTP 403", provider.catalogue_diagnostics["catalogue_message"])
+        self.assertIn("شبکه", provider.catalogue_diagnostics["catalogue_message"])
+        self.assertEqual(provider.catalogue_diagnostics["catalogue_endpoints"]["chat"], {"http_status": 403, "error": "network_blocked"})
+        self.assertNotIn("secret-token", json.dumps(provider.catalogue_diagnostics))
+
+    @patch.dict("os.environ", {"XAI_API_KEY": "test"})
+    @patch("core.ai.providers.xai.urllib.request.urlopen")
+    def test_json_403_is_an_access_denial_not_a_confirmed_bad_key(self, urlopen):
+        def denied(request, **kwargs):
+            raise urllib.error.HTTPError("https://example.invalid", 403, "Forbidden", {"Content-Type": "application/json"}, io.BytesIO(b'{"error":"secret-token"}'))
+        urlopen.side_effect = denied
+        provider = XAIProvider()
+        self.assertEqual(provider.list_models(), [])
+        self.assertEqual(provider.catalogue_diagnostics["catalogue_error"], "authentication_failed")
+        self.assertEqual(provider.catalogue_diagnostics["catalogue_http_status"], 403)
+        self.assertNotIn("secret-token", json.dumps(provider.catalogue_diagnostics))
+
+    @patch.dict("os.environ", {"XAI_API_KEY": "test"})
+    @patch("core.ai.providers.xai.urllib.request.urlopen")
+    def test_dedicated_language_endpoint_recovers_when_generic_is_html_blocked(self, urlopen):
+        def endpoint(request, **kwargs):
+            if request.full_url.endswith("/models"):
+                raise urllib.error.HTTPError("https://example.invalid", 403, "Forbidden", {"Content-Type": "text/html"}, io.BytesIO(b"<html>private</html>"))
+            if request.full_url.endswith("/language-models"):
+                return response({"models": [{"id": "grok-4.7", "output_modalities": ["text"]}]})
+            raise urllib.error.HTTPError("https://example.invalid", 404, "Not found", {}, io.BytesIO(b"private"))
+        urlopen.side_effect = endpoint
+        provider = XAIProvider()
+        self.assertEqual([item["id"] for item in provider.list_models()], ["grok-4.7"])
+        self.assertEqual(provider.catalogue_diagnostics["chat_catalogue_status"], "available")
+        self.assertEqual(provider.catalogue_diagnostics["catalogue_endpoints"]["models"]["error"], "network_blocked")
+        self.assertEqual(provider.catalogue_diagnostics["catalogue_endpoints"]["chat"]["http_status"], 200)
 
 
 @override_settings(DEBUG=True)
@@ -201,6 +246,8 @@ class XAICatalogueAPITests(TestCase):
         self.assertEqual(data["providers"]["xai"]["catalogue_status"], "unavailable")
         self.assertEqual(data["providers"]["xai"]["catalogue_error"], "connection_failed")
         self.assertEqual(data["providers"]["xai"]["catalogue_models"], 0)
+        self.assertEqual(data["providers"]["xai"]["catalogue_http_status"], None)
+        self.assertEqual(data["providers"]["xai"]["catalogue_endpoints"]["chat"], {"http_status": None, "error": "connection_failed"})
         self.assertEqual([item["id"] for item in data["models"]], ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3"])
         self.assertTrue(all(item["available"] and item["verification_status"] == "curated" for item in data["models"]))
         self.assertNotIn("private upstream detail", json.dumps(data))

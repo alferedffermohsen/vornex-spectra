@@ -1,14 +1,19 @@
+import ast
+import inspect as python_inspect
 import json
 import os
+import re
 import tempfile
+import textwrap
 from datetime import datetime, timezone as dt_timezone
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
+from playwright.sync_api import Error as PlaywrightError
 from core.models import Prospect, ProspectEvidence, ProspectFinding, WebsiteAudit
 from core.website_audit import (
-    WebsiteAuditError, build_findings, inspect_website_crawl, validate_target_url,
+    WebsiteAuditError, build_findings, inspect_website, inspect_website_crawl, validate_target_url,
     _load_robots_policy, _robots_allows, _parse_sitemap_document, _discover_sitemap_urls, _parse_robots_rules,
     inspect_keyboard_focus, _crawl_page_priority, _detect_access_challenge,
 )
@@ -498,6 +503,24 @@ class WebsiteAuditAPITests(TestCase):
         self.assertEqual(self.prospect.evidence.count(), 1)
         self.assertEqual(self.prospect.evidence.first().metadata["capture_type"], "playwright_same_host_crawl")
 
+    @patch("core.website_views._start_audit_worker", side_effect=lambda audit_id, url, max_pages, prospect_id=None: __import__("core.website_views", fromlist=["_run_website_audit"])._run_website_audit(audit_id, url, max_pages, prospect_id))
+    @patch("core.website_views.inspect_website_crawl", side_effect=RuntimeError("internal fixture failure"))
+    def test_crawl_worker_persists_the_internal_error_code(self, inspect, start_worker):
+        response = self.client.post("/api/audits/crawl/", data=json.dumps({"url": "https://93.184.216.34/", "max_pages": 4}), content_type="application/json")
+        self.assertEqual(response.status_code, 202)
+        audit = WebsiteAudit.objects.get()
+        self.assertEqual(audit.status, WebsiteAudit.Status.FAILED)
+        self.assertEqual(audit.error_code, "crawl_failed")
+        self.assertEqual(audit.progress["error_code"], "crawl_failed")
+
+    @patch("core.website_views._start_audit_worker", side_effect=RuntimeError("worker fixture failure"))
+    def test_worker_start_failure_preserves_a_retryable_code(self, start_worker):
+        response = self.client.post("/api/audits/crawl/", data=json.dumps({"url": "https://93.184.216.34/", "max_pages": 4}), content_type="application/json")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"]["code"], "worker_start_failed")
+        audit = WebsiteAudit.objects.get()
+        self.assertEqual(audit.progress["error_code"], "worker_start_failed")
+
     @patch("core.website_views._BROWSER_AUDIT_SLOTS")
     def test_crawl_returns_retryable_429_when_browser_slot_is_busy(self, slots):
         slots.acquire.return_value = False
@@ -949,6 +972,37 @@ class DeeperTechnicalSignalFindingTests(TestCase):
 
 
 class ScreenshotOptionalCrawlRegressionTests(TestCase):
+    def test_dom_scripts_with_return_are_callable_in_python_playwright(self):
+        tree = ast.parse(textwrap.dedent(python_inspect.getsource(inspect_website)))
+        scripts = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "evaluate" and isinstance(node.func.value, ast.Name) and node.func.value.id == "page" and node.args:
+                try:
+                    script = ast.literal_eval(node.args[0])
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(script, str) and re.search(r"\breturn\b", script):
+                    scripts.append(script)
+        self.assertGreaterEqual(len(scripts), 2)
+        for script in scripts:
+            self.assertTrue(script.lstrip().startswith("() => {"), "Playwright Python evaluates strings with top-level return as invalid JavaScript")
+            self.assertTrue(script.rstrip().endswith("}"))
+
+    @patch("core.website_audit._inspect_static")
+    @patch("core.website_audit.sync_playwright")
+    def test_browser_dom_runtime_errors_fall_back_to_static_html(self, playwright, static):
+        browser = playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        page.goto.return_value.status = 200
+        page.goto.return_value.headers = {}
+        page.title.return_value = "Example"
+        page.locator.return_value.inner_text.return_value = "Public content"
+        page.evaluate.side_effect = PlaywrightError("ReferenceError: page script failed")
+        static.return_value = {"result": {"inspection_mode": "static_html"}, "screenshot": None}
+        inspection = inspect_website("https://93.184.216.34/")
+        self.assertEqual(inspection["result"]["inspection_mode"], "static_html")
+        static.assert_called_once()
+
     @patch("core.website_audit._discover_sitemap_urls", return_value={"documents": [], "candidates": [], "errors": []})
     @patch("core.website_audit._load_robots_policy", return_value={"state": "missing", "status": 404, "rules": [], "sitemaps": []})
     @patch("core.website_audit.inspect_website")

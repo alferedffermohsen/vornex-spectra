@@ -211,6 +211,10 @@ class PagesAuthenticationCorsTests(TestCase):
         self.assertEqual(rejected.json(), {"error": "csrf_failed"})
         self.assertNotIn("Access-Control-Allow-Origin", rejected)
 
+    @override_settings(STORAGES={
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    })
     def test_cors_headers_are_limited_to_api_routes(self):
         response = self.client.get(
             "/admin/login/", secure=True, HTTP_HOST=self.api_host, HTTP_ORIGIN=self.origin,

@@ -196,6 +196,7 @@ def website_audits(request):
         WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.RUNNING).update(status=audit.status, error_code=audit.error_code, completed_at=audit.completed_at, updated_at=timezone.now())
         return _error({"code": exc.code, "message": exc.message}, exc.status)
     except Exception:
+        logger.exception("Website inspection failed for audit %s", audit.id)
         audit.status = WebsiteAudit.Status.FAILED
         audit.error_code = "inspection_failed"
         audit.completed_at = timezone.now()
@@ -295,7 +296,7 @@ def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
         logger.exception("Website crawl failed for audit %s",audit_id)
         WebsiteAudit.objects.filter(id=audit_id,status=WebsiteAudit.Status.RUNNING).update(
             status=WebsiteAudit.Status.FAILED,error_code="crawl_failed",completed_at=timezone.now(),
-            progress={"stage":"failed","message":"بررسی سایت با خطای داخلی متوقف شد","percent":100},
+            progress={"stage":"failed","message":"بررسی سایت با خطای داخلی متوقف شد","percent":100,"error_code":"crawl_failed"},
         )
     finally:
         _BROWSER_AUDIT_SLOTS.release()
@@ -369,7 +370,7 @@ def website_audit_crawl(request):
         audit.status=WebsiteAudit.Status.FAILED
         audit.error_code="worker_start_failed"
         audit.completed_at=timezone.now()
-        audit.progress={"stage":"failed","message":"اجرای پردازش بررسی سایت آغاز نشد","percent":100}
+        audit.progress={"stage":"failed","message":"اجرای پردازش بررسی سایت آغاز نشد","percent":100,"error_code":"worker_start_failed"}
         audit.save(update_fields=["status","error_code","completed_at","progress","updated_at"])
         logger.exception("Could not start website audit worker %s",audit.id)
         return _error({"code":"worker_start_failed","message":"اجرای بررسی سایت آغاز نشد."},503)
