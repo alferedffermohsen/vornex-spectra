@@ -15,6 +15,7 @@ from .exceptions import AIError, ProviderNotConfigured, ProviderUnavailableError
 from .files import prepare_upload
 from .router import AIRouter
 from .service import generate_text
+from .operations import OperationCancelled, OperationControl, cancel_operation, owner_for, register_operation
 from .web_search import capability as search_capability, search_requested, search_web, web_context
 from core.models import Conversation, ChatMessage, ChatAttachment, WebsiteAudit, OwnerProfile
 from .types import AIRequest
@@ -22,14 +23,18 @@ from .types import AIRequest
 logger = logging.getLogger(__name__)
 
 
-def _attach_public_url_context(user_text):
+def _attach_public_url_context(user_text, control=None):
     match = re.search(r"https?://[^\s<>\"']+", user_text or "", re.IGNORECASE)
     if not match:
         return user_text
     raw_url = match.group(0).rstrip(").,;!?]")
     try:
-        from core.website_audit import inspect_website
-        inspected = inspect_website(raw_url, timeout_ms=12000, capture_screenshots=False)
+        from core.website_audit import WebsiteAuditCancelled, inspect_website
+        def check_cancelled():
+            if control and control.check(force=True):
+                raise WebsiteAuditCancelled()
+        inspected = inspect_website(raw_url, timeout_ms=12000, capture_screenshots=False,
+                                    **({"cancel_check": check_cancelled} if control and control.id else {}))
         result = inspected.get("result") if isinstance(inspected, dict) else {}
         page = result.get("page_data") if isinstance(result, dict) else {}
         page = page if isinstance(page, dict) else {}
@@ -52,6 +57,8 @@ def _attach_public_url_context(user_text):
             + json.dumps(evidence, ensure_ascii=False)[:18000]
             + "\n\nUser request: " + user_text
         )
+    except WebsiteAuditCancelled:
+        raise OperationCancelled() from None
     except Exception as exc:
         logger.info("Public URL context retrieval failed (%s).", type(exc).__name__)
         return (
@@ -195,7 +202,7 @@ def _request_payload(request):
         if key in ("web_search", "thinking_mode") and isinstance(item, bool):
             return item
         return item.strip() if isinstance(item, str) else ""
-    payload = {key: value(key) for key in ("prompt", "conversation_id", "model", "image_model", "mode", "timezone", "web_search", "thinking_mode")}
+    payload = {key: value(key) for key in ("prompt", "conversation_id", "model", "image_model", "mode", "timezone", "web_search", "thinking_mode", "operation_id")}
     payload["thinking_mode"] = payload["thinking_mode"] is True or str(payload["thinking_mode"]).lower() in ("1", "true", "on", "yes")
     if payload["mode"] not in {"", "chat", "image"}:
         raise ValueError("invalid_mode")
@@ -241,6 +248,13 @@ def _selectable_models(router, live=None):
         item = {**model_metadata(provider, item["id"]), **item}
         if chat_model(provider, item["id"]) and model_allowed(item):
             result.append(item)
+    if "gemini" in getattr(router, "registry", {}):
+        provider = router._provider("gemini")
+        if provider and provider.is_configured() and not any(item.get("provider") == "gemini" for item in result):
+            preferred = getattr(provider, "model", "")
+            if chat_model("gemini", preferred):
+                result.append({**model_metadata("gemini", preferred, group=group_for("gemini", preferred)),
+                               "catalogue_source": "configured", "verification_status": "configured", "availability": "configured"})
     if "xai" in getattr(router, "registry", {}):
         provider = router._provider("xai")
         if provider and provider.is_configured():
@@ -292,6 +306,9 @@ def _default_model(router, models):
     preferred_provider = router._provider(router.default_provider)
     preferred = getattr(preferred_provider, "model", "") if preferred_provider else ""
     if any(item["id"] == preferred for item in models):
+        return preferred
+    if (router.default_provider == "gemini" and preferred_provider and getattr(preferred_provider, "is_configured", lambda: False)()
+            and chat_model("gemini", preferred)):
         return preferred
     if "xai" in getattr(router, "registry", {}):
         xai = router._provider("xai")
@@ -403,7 +420,9 @@ def ai_models(request):
                            "catalogue_models": live_count, "image_catalogue_models": image_count,
                            "catalogue_status": state.get("catalogue_status") or ("available" if live_count else "unavailable" if configured else "not_configured"),
                            "catalogue_error": state.get("catalogue_error", ""), "catalogue_message": state.get("catalogue_message", ""),
-                           "catalogue_sources": state.get("catalogue_sources", [])}
+                           "catalogue_sources": state.get("catalogue_sources", []),
+                           "chat_catalogue_status": state.get("chat_catalogue_status", ""),
+                           "image_catalogue_status": state.get("image_catalogue_status", "")}
     selectable_ids = {item["id"] for item in models}
     catalogue = {item["id"]: item for name, state in providers.items() for item in candidate_models(name, state["configured"])
                  if item["id"] not in selectable_ids}
@@ -455,6 +474,14 @@ def conversation_from_audit(request):
         return JsonResponse({"error":"authentication_required"},status=401)
     try: payload=json.loads(request.body or b"{}")
     except (ValueError,UnicodeDecodeError): return JsonResponse({"error":"invalid_json"},status=400)
+    if not isinstance(payload,dict): return JsonResponse({"error":"invalid_json"},status=400)
+    try:
+        token = register_operation(payload.get("operation_id"), owner_for(request))
+    except ValueError as exc:
+        return JsonResponse({"error":str(exc)},status=400 if str(exc) == "invalid_operation_id" else 404)
+    control = OperationControl(token, owner_for(request))
+    if control.check(force=True):
+        return JsonResponse({"error":"operation_cancelled"},status=409)
     audit=WebsiteAudit.objects.filter(id=payload.get("audit_id"),**_owner_filter(request)).first()
     if not audit or audit.status != "completed": return JsonResponse({"error":"audit_not_found_or_incomplete"},status=404)
     summary=payload.get("summary")
@@ -464,6 +491,8 @@ def conversation_from_audit(request):
     model=requested_model if chat_model(provider_for_model(requested_model), requested_model) and _configured_chat_provider(router, requested_model) else ""
     if not model:
         model=_default_model(router,_selectable_models(router))
+    if control.check(force=True):
+        return JsonResponse({"error":"operation_cancelled"},status=409)
     data=audit.result if isinstance(audit.result,dict) else {}
     analysis=data.get("ai_analysis") if isinstance(data.get("ai_analysis"),dict) else {}
     historical_model=analysis.get("model") if isinstance(analysis.get("model"),str) else ""
@@ -767,6 +796,15 @@ if settings.DEBUG:
 
 
 @require_POST
+def ai_cancel_operation(request, operation_id):
+    if _auth_required(request):
+        return JsonResponse({"error": "authentication_required"}, status=401)
+    if not cancel_operation(operation_id, owner_for(request)):
+        return JsonResponse({"error": "operation_not_found"}, status=404)
+    return JsonResponse({"cancelled": True})
+
+
+@require_POST
 def ai_chat_stream(request):
     if _auth_required(request):
         return JsonResponse({"error": "authentication_required"}, status=401)
@@ -782,6 +820,8 @@ def ai_chat_stream(request):
     if len(prompt) > 20000 or len(uploads) > MAX_CURRENT_FILES or sum(f.size for f in uploads) > MAX_TOTAL_UPLOAD_BYTES:
         return JsonResponse({"error": "request_limit_exceeded"}, status=400)
     try:
+        token = register_operation(payload.get("operation_id"), owner_for(request))
+        control = OperationControl(token, owner_for(request))
         current_attachments = [prepare_upload(upload) for upload in uploads]
         conversation = _find_conversation(request, conversation_id)
         if conversation_id and not conversation:
@@ -820,29 +860,43 @@ def ai_chat_stream(request):
         def event_stream():
             parts = []
             actual_model = image_id or model
+            assistant = None
             try:
+                control.raise_if_cancelled(force=True)
                 searching = bool(model and search_requested(search_mode, user_text))
                 yield "data: " + json.dumps({"type": "start", "conversation_id": str(conversation.id), "model": image_id or model, "thinking_mode": thinking_mode, "searching": searching}, ensure_ascii=False) + "\n\n"
+                control.raise_if_cancelled(force=True)
                 research = _research(user_text, search_mode) if model else None
+                control.raise_if_cancelled(force=True)
                 sources = (research or {}).get("sources", [])
                 search_info = {key: value for key, value in (research or {}).items() if key != "sources"}
                 if research:
                     yield "data: " + json.dumps({"type": "sources", "sources": sources, "search_info": search_info}, ensure_ascii=False) + "\n\n"
-                enriched_text = _attach_public_url_context(user_text) if model else user_text
+                enriched_text = _attach_public_url_context(user_text, control) if model else user_text
+                control.raise_if_cancelled(force=True)
                 context["clock"] = live_clock(time_zone)
                 instruction = _system_instruction_for(request, context, thinking_mode)
                 full_prompt = build_prompt(context, enriched_text, attachment_notes, web_context(research))
                 ai_request = AIRequest(prompt=full_prompt, system_instruction=instruction, attachments=all_attachments, model=model, thinking_mode=thinking_mode)
                 if model and provider and provider.is_configured() and hasattr(provider, "generate_stream"):
-                    for piece in provider.generate_stream(ai_request):
-                        parts.append(piece)
-                        yield "data: " + json.dumps({"type": "delta", "text": piece}, ensure_ascii=False) + "\n\n"
+                    iterator = iter(provider.generate_stream(ai_request))
+                    try:
+                        for piece in iterator:
+                            control.raise_if_cancelled(force=True)
+                            parts.append(piece)
+                            yield "data: " + json.dumps({"type": "delta", "text": piece}, ensure_ascii=False) + "\n\n"
+                            control.raise_if_cancelled(force=True)
+                    finally:
+                        if hasattr(iterator, "close"):
+                            iterator.close()
                     actual_model = getattr(provider, "last_stream_model", model)
                 elif model:
                     fallback = generate_text(full_prompt, system_instruction=instruction, attachments=all_attachments, model=model, thinking_mode=thinking_mode)
+                    control.raise_if_cancelled(force=True)
                     parts.append(fallback.text)
                     actual_model = fallback.model or model
                     yield "data: " + json.dumps({"type": "delta", "text": fallback.text}, ensure_ascii=False) + "\n\n"
+                control.raise_if_cancelled(force=True)
                 answer = "".join(parts)
                 if not answer.strip() and not artifact_kind:
                     raise ProviderUnavailableError(EMPTY_AI_RESPONSE)
@@ -853,7 +907,9 @@ def ai_chat_stream(request):
                 )
                 artifacts = []
                 if artifact_kind:
+                    control.raise_if_cancelled(force=True)
                     artifacts, notice = _artifact_for_message(assistant, artifact_kind, user_text, all_attachments, answer, image_id)
+                    control.raise_if_cancelled(force=True)
                     if not artifacts or not answer.strip():
                         if answer.strip():
                             answer = notice
@@ -875,10 +931,21 @@ def ai_chat_stream(request):
                 conversation.save(update_fields=["selected_model", "updated_at"])
                 if actual_model and not image_id:
                     _maybe_update_summary(conversation, actual_model)
+                control.raise_if_cancelled(force=True)
                 yield "data: " + json.dumps({"type": "done", "conversation_id": str(conversation.id), "model": actual_model,
                                              "message_id": str(assistant.id), "created_at": assistant.created_at.isoformat(),
                                              "sources": sources, "search_info": search_info, "thinking_mode": thinking_mode,
                                              "artifacts": artifacts, "provider": assistant.provider}, ensure_ascii=False) + "\n\n"
+            except OperationCancelled:
+                if assistant:
+                    for attachment in assistant.stored_attachments.all():
+                        if attachment.file:
+                            try:
+                                attachment.file.delete(save=False)
+                            except OSError:
+                                logger.warning("Could not remove cancelled chat artifact %s", attachment.id, exc_info=True)
+                    assistant.delete()
+                yield "data: " + json.dumps({"type": "cancelled", "conversation_id": str(conversation.id)}, ensure_ascii=False) + "\n\n"
             except Exception as exc:
                 logger.exception("Streaming chat failed")
                 message = str(exc) if isinstance(exc, AIError) else "در پردازش پیام خطایی رخ داد. دوباره تلاش کن."
@@ -889,8 +956,10 @@ def ai_chat_stream(request):
         response["X-Accel-Buffering"] = "no"
         return response
     except ValueError as exc:
-        if str(exc) in {"invalid_conversation_id", "image_model_not_available"}:
+        if str(exc) in {"invalid_conversation_id", "image_model_not_available", "invalid_operation_id"}:
             return JsonResponse({"error": str(exc)}, status=400)
+        if str(exc) == "operation_not_found":
+            return JsonResponse({"error": str(exc)}, status=404)
         return JsonResponse({"error": "invalid_attachment", "detail": str(exc)}, status=400)
     except ProviderNotConfigured as exc:
         return JsonResponse({"error": "ai_not_configured", "detail": str(exc) or "کلید ارائه‌دهنده انتخاب‌شده تنظیم نشده است."}, status=503)
@@ -899,3 +968,4 @@ def ai_chat_stream(request):
 
 if settings.DEBUG:
     ai_chat_stream = csrf_exempt(ai_chat_stream)
+    ai_cancel_operation = csrf_exempt(ai_cancel_operation)

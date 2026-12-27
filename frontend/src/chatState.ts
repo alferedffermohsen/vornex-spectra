@@ -5,7 +5,7 @@ export type FileItem = { id: string; name: string; mime_type: string; size: numb
 export type Message = { id: string; role: 'user' | 'assistant'; text: string; files?: string[]; model?: string; provider?: string; created_at?: string; sources?: Source[]; search_info?: SearchInfo; thinking_mode?: boolean; artifacts?: Artifact[]; file_items?: FileItem[] }
 export type Model = { id: string; name: string; provider: string; group: 'recommended' | 'reasoning' | 'fast' | 'general'; capability?: string; available?: boolean; verification_status?: string; pricing?: string; pricing_url?: string; pricing_verified?: boolean; availability?: string; catalogue_source?: string; thinking_supported?: boolean; account_entitlement?: boolean }
 export type Conversation = { id: string; title: string; model: string; provider?: string; pinned?: boolean; updated_at?: string; created_at?: string }
-export type ProviderStatus = { configured: boolean; catalogue_status?: string; catalogue_error?: string; catalogue_message?: string; catalogue_sources?: string[]; selectable_models?: number; catalogue_models?: number; image_catalogue_models?: number }
+export type ProviderStatus = { configured: boolean; catalogue_status?: string; catalogue_error?: string; catalogue_message?: string; catalogue_sources?: string[]; selectable_models?: number; catalogue_models?: number; image_catalogue_models?: number; chat_catalogue_status?: string; image_catalogue_status?: string }
 export type ProviderStatuses = Record<string, ProviderStatus>
 
 const fallback = (id: string, name: string, provider: string, group: Model['group'], pricing = 'paid_api', thinking = false): Model => ({
@@ -59,6 +59,26 @@ export function sortConversations(items: Conversation[]): Conversation[] {
 export function isImageModel(item: Pick<Model, 'id' | 'capability'> | string): boolean {
   if (typeof item === 'string') return /^(?:gpt-image-|chatgpt-image-|dall-e-|grok-imagine-image|gemini-.*(?:image|nano-banana))/.test(item)
   return item.capability === 'image' || isImageModel(item.id)
+}
+
+export function websiteUrl(value: string): string {
+  const match = (value || '').trim().match(/https?:\/\/[^\s<>"'«»“”]+|(?:^|[\s(:：،؛[«“‘])((?:www\.)?(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+[\p{L}]{2,}(?::\d+)?(?:[/?#][^\s<>"'«»“”]*)?)/iu)
+  const raw = (match?.[1] || match?.[0] || '').trim().replace(/[),.;!?؟\]،؛]+$/u, '')
+  if (!raw) return ''
+  const normalized = /^https?:\/\//i.test(raw) ? raw : 'https://' + raw
+  try {
+    const parsed = new URL(normalized)
+    if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname.includes('.') || parsed.username || parsed.password) return ''
+    return parsed.href
+  } catch { return '' }
+}
+
+export function isWebsiteAnalysisRequest(value: string): boolean {
+  const trimmed = (value || '').trim()
+  const url = websiteUrl(trimmed)
+  if (!url) return false
+  if (trimmed === url || trimmed === url.replace(/\/$/, '') || trimmed === trimmed.split(/\s+/)[0]) return true
+  return /(?:تحلیل|بررسی|ببرس|اسکن|خزش|ممیزی|ارزیابی|بازبینی|واکاوی|آنالیز|چک|audit|analy[sz]e|review|crawl|inspect|check|scan|evaluate)\s*(?:این|این وب|وب|سایت|وب‌سایت|website|site|page|url|link)?|(?:وب.?سایت|سایت|لینک|website|site|page|url|link)\s*(?:را|رو)?\s*(?:تحلیل|بررسی|اسکن|خزش|ممیزی|ارزیابی|بازبینی|واکاوی|آنالیز|چک|ببین)/iu.test(trimmed)
 }
 
 export function modelSelectable(item: Model): boolean {
@@ -117,8 +137,10 @@ export function modelFromId(id: string): Model | null {
   return { id, name, provider, group: 'general', capability: isImageModel(id) ? 'image' : 'chat', available: true, catalogue_source: 'curated_candidate', thinking_supported: thinking }
 }
 
-export function providerStatusMessage(status?: ProviderStatus): string {
+export function providerStatusMessage(status?: ProviderStatus, capability: 'chat' | 'image' = 'chat'): string {
   if (!status) return ''
+  if (capability === 'chat' && status.chat_catalogue_status === 'available') return ''
+  if (capability === 'image' && status.image_catalogue_status === 'available') return ''
   if (status.catalogue_message) return status.catalogue_message
   if (status.configured === false || status.catalogue_status === 'not_configured') return 'کلید این ارائه‌دهنده در بک‌اند تنظیم نشده است.'
   if (status.catalogue_status === 'partial') return 'بخشی از فهرست زنده در دسترس است؛ مدل‌های شناخته‌شده همچنان قابل انتخاب‌اند.'

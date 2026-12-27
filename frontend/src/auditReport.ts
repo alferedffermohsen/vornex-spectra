@@ -16,9 +16,7 @@ export function buildAuditMarkdown(a: any, r: any) {
   const mainItems = sortedItems.slice(0, 5);
   const optional = sortedItems.slice(5, 8);
   const crawlData = a?.result?.crawl;
-  const pages = crawlData
-    ? (crawlData.pages_inspected ?? 0) + (crawlData.pages_failed ?? Math.max(0, (crawlData.pages?.length ?? 0) - (crawlData.pages_inspected ?? 0)))
-    : 1;
+  const pages = crawlData ? (crawlData.pages_inspected ?? 0) : 1;
   const out = [
     '# گزارش بررسی وب‌سایت',
     `**آدرس:** ${a?.final_url || a?.submitted_url || 'نامشخص'} · **صفحات بررسی‌شده:** ${pages}`,
@@ -28,6 +26,12 @@ export function buildAuditMarkdown(a: any, r: any) {
     '',
   ];
   const crawl = a?.result?.crawl;
+  const staticRoot = a?.result?.inspection_mode === 'static_html' || a?.result?.page_data?.inspection_mode === 'static_html';
+  if (staticRoot || crawl?.inspection_modes?.static_html > 0) {
+    out.push(!staticRoot && crawl?.inspection_modes?.browser > 0
+      ? '> بخشی از صفحات فقط از HTML عمومی بررسی شد؛ اجرای JavaScript، چیدمان موبایل و زمان‌بندی عملکرد برای آن صفحات ارزیابی نشد.'
+      : '> مرورگر در این نوبت در دسترس نبود؛ محتوای HTML عمومی بررسی شد، اما اجرای JavaScript، اسکرین‌شات، چیدمان موبایل و زمان‌بندی عملکرد ارزیابی نشد.', '');
+  }
   if (crawl) {
     out.push(
       '## دامنه و پوشش بررسی', '',
@@ -37,6 +41,7 @@ export function buildAuditMarkdown(a: any, r: any) {
       `- پیوندهای داخلی خراب: ${(crawl.broken_links || []).length}`,
       `- سقف صفحات این نوبت: ${crawl.max_pages ?? 'نامشخص'}`,
       `- رسیدن به سقف خزش: ${crawl.crawl_limit_reached ? 'بله؛ بخشی از صفحات ممکن است بررسی نشده باشند' : 'خیر'}`,
+      ...(crawl.time_budget_reached ? ['- محدودیت زمانی خزش فعال شد؛ صفحات باقی‌مانده بررسی نشدند.'] : []),
       `- URLهای واردشده به صف بررسی: ${crawl.discovered_urls_total ?? 'نامشخص'}`, '',
     );
     (crawl.pages || []).slice(0, 20).forEach((page: any) => {
@@ -130,23 +135,29 @@ export function buildAuditMarkdown(a: any, r: any) {
     '',
     '> این گزارش بر پایه بررسی محدود و غیرفعال صفحات عمومی تهیه شده است؛ جایگزین تست نفوذ، ممیزی کامل دسترس‌پذیری یا Lighthouse نیست.',
   );
-  if (typeof r?.visual_summary === 'string' && r.visual_summary.trim()) {
+  const visualItems = Array.isArray(r?.visual_review) ? r.visual_review.slice(0, 5) : [];
+  const visualSources = r?.visual_sources || {};
+  const visualAvailable = Boolean(!staticRoot && r?.visual_review_status !== 'unavailable' && (a?.screenshot_available || a?.mobile_screenshot_available || visualSources.desktop_screenshot || visualSources.mobile_screenshot || r?.visual_review_status === 'completed' || visualItems.length));
+  const staticInspection = staticRoot || (crawl?.inspection_modes?.static_html > 0 && !visualAvailable);
+  const visualScope = staticInspection || r?.visual_review_status === 'unavailable' || !visualAvailable
+    ? 'اسکرین‌شات یا شواهد بصری قابل استفاده در این نوبت در دسترس نبود؛ بررسی بصری انجام نشد.'
+    : r?.visual_scope || 'بررسی بصری فقط بر اساس تصاویر موجود صفحه اصلی انجام شده است؛ سایر صفحات با اسکرین‌شات جداگانه بررسی نشده‌اند.';
+  if (visualAvailable && typeof r?.visual_summary === 'string' && r.visual_summary.trim()) {
     out.push('**خلاصه بصری:** ' + r.visual_summary.trim(), '');
   }
-  if (Array.isArray(r?.visual_strengths) && r.visual_strengths.length) {
+  if (visualAvailable && Array.isArray(r?.visual_strengths) && r.visual_strengths.length) {
     out.push('**نقاط قوت مشاهده‌شده:**');
     r.visual_strengths.slice(0, 3).forEach((item: string) => out.push('- ' + item));
     out.push('');
   }
-  const visualItems = Array.isArray(r?.visual_review) ? r.visual_review.slice(0, 5) : [];
   out.push(
     "",
     "## بررسی بصری رابط کاربری",
     "",
-    r?.visual_scope || "بررسی بصری بر اساس تصاویر دسکتاپ و موبایل صفحه اصلی انجام شده است.",
+    visualScope,
     "",
   );
-  if (visualItems.length) {
+  if (visualAvailable && visualItems.length) {
     visualItems.forEach((item: any) => {
       out.push(
         "- **" + (item.observation || "مشاهده بصری") + "**",
@@ -157,7 +168,7 @@ export function buildAuditMarkdown(a: any, r: any) {
         "",
       );
     });
-  } else if (r?.visual_review_status === "completed") {
+  } else if (visualAvailable && r?.visual_review_status === "completed") {
     out.push("در تصاویر بررسی‌شده، مشکل بصری مشخصی با اطمینان کافی ثبت نشد.", "");
   }
   if (Array.isArray(r?.limitations) && r.limitations.length) {
