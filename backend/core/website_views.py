@@ -3,7 +3,6 @@ import logging
 import threading
 import uuid
 from django.db import close_old_connections
-from decimal import Decimal
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
@@ -12,7 +11,7 @@ from django.utils.html import escape
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
-from core.models import Prospect, ProspectEvidence, ProspectFinding, WebsiteAudit
+from core.models import WebsiteAudit
 from core.website_audit import WebsiteAuditCancelled, WebsiteAuditError, inspect_website, inspect_website_crawl, validate_target_url
 from core.ai.operations import OperationControl, cancel_operation, operation_id, owner_for, register_operation
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -33,7 +32,7 @@ def _error(message, status=400):
 
 def _audit_json(audit, include_result=False):
     data = {
-        "id": str(audit.id), "prospect_id": str(audit.prospect_id) if audit.prospect_id else None,
+        "id": str(audit.id),
         "submitted_url": audit.submitted_url, "final_url": audit.final_url,
         "status": audit.status, "http_status": audit.http_status,
         "progress": audit.progress or {},
@@ -95,13 +94,6 @@ def website_audits(request):
     except WebsiteAuditError as exc:
         return _error({"code": exc.code, "message": exc.message}, exc.status)
 
-    prospect = None
-    prospect_id = payload.get("prospect_id")
-    if prospect_id:
-        prospect = Prospect.objects.filter(id=prospect_id, **_owner_filter(request)).first()
-        if not prospect:
-            return _error("prospect_not_found", 404)
-
     if not _BROWSER_AUDIT_SLOTS.acquire(blocking=False):
         response = _error("audit_busy", 429)
         response["Retry-After"] = "15"
@@ -118,7 +110,7 @@ def website_audits(request):
         return _error(str(exc), 400 if str(exc) == "invalid_operation_id" else 404)
     audit = WebsiteAudit.objects.create(
         id=token, owner=request.user if request.user.is_authenticated else None,
-        prospect=prospect, submitted_url=target["url"],
+        submitted_url=target["url"],
         status=WebsiteAudit.Status.RUNNING, started_at=timezone.now(),
     )
     control = OperationControl(token, owner_for(request))
@@ -162,29 +154,6 @@ def website_audits(request):
                 audit.mobile_screenshot.delete(save=False)
             return _error("audit_cancelled", 409) if WebsiteAudit.objects.filter(id=audit.id, status=WebsiteAudit.Status.CANCELLED).exists() else _error("audit_not_found", 404)
 
-        if prospect:
-            observed_at = timezone.datetime.fromisoformat(result["observed_at"])
-            evidence = ProspectEvidence.objects.create(
-                prospect=prospect, kind=ProspectEvidence.Kind.WEBSITE,
-                source_url=result["final_url"], title=f"Website inspection: {result['title'] or result['final_url']}",
-                content=json.dumps({
-                    "http_status": result["http_status"],
-                    "page_data": result["page_data"],
-                    "response_headers": result["response_headers"],
-                    "request_count": result["request_count"],
-                }, ensure_ascii=False),
-                observed_at=observed_at, confidence=Decimal("0.980"), verified=False,
-                metadata={"audit_id": str(audit.id), "capture_type": "playwright_passive"},
-            )
-            for finding in result["findings"]:
-                ProspectFinding.objects.create(
-                    prospect=prospect, evidence=evidence, category=finding["category"][:60],
-                    severity=finding["severity"], state=ProspectFinding.State.OBSERVED,
-                    title=finding["title"][:240], description=finding["description"],
-                    business_impact=finding["business_impact"],
-                    recommendation=finding["recommendation"],
-                    confidence=Decimal(str(finding["confidence"])),
-                )
         return JsonResponse(_audit_json(audit, include_result=True), status=201)
     except WebsiteAuditCancelled:
         _mark_audit_cancelled(audit.id)
@@ -218,13 +187,12 @@ def _mark_audit_cancelled(audit_id):
     )
 
 
-def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
+def _run_website_audit(audit_id, target_url, max_pages):
     close_old_connections()
     try:
         audit = WebsiteAudit.objects.filter(id=audit_id).first()
         if not audit:
             return
-        prospect = Prospect.objects.filter(id=prospect_id, owner=audit.owner).first() if prospect_id else None
 
         def persist_progress(payload):
             WebsiteAudit.objects.filter(id=audit_id, status=WebsiteAudit.Status.RUNNING).update(progress=payload)
@@ -265,24 +233,6 @@ def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
                 if audit.mobile_screenshot:
                     audit.mobile_screenshot.delete(save=False)
                 return
-            if prospect:
-                evidence=ProspectEvidence.objects.create(
-                    prospect=prospect,kind=ProspectEvidence.Kind.WEBSITE,
-                    source_url=result.get("final_url") or target_url,
-                    title=f"Website crawl: {result.get('title') or target_url}",
-                    content=json.dumps(result,ensure_ascii=False),
-                    observed_at=timezone.datetime.fromisoformat(result["observed_at"]),
-                    confidence=Decimal("0.980"),verified=False,
-                    metadata={"audit_id":str(audit.id),"capture_type":"playwright_same_host_crawl"},
-                )
-                for finding in result.get("findings",[]):
-                    ProspectFinding.objects.create(
-                        prospect=prospect,evidence=evidence,category=finding["category"][:60],
-                        severity=finding["severity"],state=ProspectFinding.State.OBSERVED,
-                        title=finding["title"][:240],description=finding["description"],
-                        business_impact=finding["business_impact"],recommendation=finding["recommendation"],
-                        confidence=Decimal(str(finding["confidence"])),
-                    )
         WebsiteAudit.objects.filter(id=audit_id).update(progress=audit.progress)
     except WebsiteAuditCancelled:
         _mark_audit_cancelled(audit_id)
@@ -303,10 +253,10 @@ def _run_website_audit(audit_id, target_url, max_pages, prospect_id=None):
         close_old_connections()
 
 
-def _start_audit_worker(audit_id,target_url,max_pages,prospect_id=None):
+def _start_audit_worker(audit_id,target_url,max_pages):
     threading.Thread(
         target=_run_website_audit,
-        args=(audit_id,target_url,max_pages,prospect_id),
+        args=(audit_id,target_url,max_pages),
         name=f"spectra-audit-{audit_id}",daemon=True,
     ).start()
 
@@ -331,12 +281,6 @@ def website_audit_crawl(request):
             return _error({"code":exc.code,"message":exc.message},exc.status)
         return _error({"code":"invalid_page_limit","message":"Page limit must be an integer between 2 and 5000."})
 
-    prospect=None
-    prospect_id=payload.get("prospect_id")
-    if prospect_id:
-        prospect=Prospect.objects.filter(id=prospect_id,**_owner_filter(request)).first()
-        if not prospect:
-            return _error("prospect_not_found",404)
     if not _BROWSER_AUDIT_SLOTS.acquire(blocking=False):
         response=_error("audit_busy",429)
         response["Retry-After"]="15"
@@ -358,13 +302,13 @@ def website_audit_crawl(request):
     audit=WebsiteAudit.objects.create(
         id=token,
         owner=request.user if request.user.is_authenticated else None,
-        prospect=prospect,submitted_url=target["url"],status=WebsiteAudit.Status.RUNNING,
+        submitted_url=target["url"],status=WebsiteAudit.Status.RUNNING,
         started_at=timezone.now(),
         progress={"stage":"queued","message":"در صف آماده‌سازی بررسی","percent":1,
                   "pages_completed":0,"pages_total":max_pages},
     )
     try:
-        _start_audit_worker(str(audit.id),target["url"],max_pages,str(prospect.id) if prospect else None)
+        _start_audit_worker(str(audit.id),target["url"],max_pages)
     except Exception:
         _BROWSER_AUDIT_SLOTS.release()
         audit.status=WebsiteAudit.Status.FAILED
@@ -463,7 +407,6 @@ def _audit_export_payload(audit):
             "created_at": audit.created_at.isoformat(),
             "completed_at": audit.completed_at.isoformat() if audit.completed_at else None,
             "error_code": audit.error_code, "screenshot_available": bool(audit.screenshot),
-            "prospect_id": str(audit.prospect_id) if audit.prospect_id else None,
         },
         "result": _sanitize_export_value(audit.result or {}),
     }

@@ -1,12 +1,84 @@
-@import '@fontsource/vazirmatn/arabic-400.css';
-@import '@fontsource/vazirmatn/arabic-500.css';
-@import '@fontsource/vazirmatn/arabic-600.css';
-@import '@fontsource/vazirmatn/arabic-700.css';
-@import '@fontsource/vazirmatn/latin-400.css';
-@import '@fontsource/vazirmatn/latin-500.css';
-@import '@fontsource/vazirmatn/latin-600.css';
-@import '@fontsource/vazirmatn/latin-700.css';
-@import '@fontsource/dm-mono/latin-400.css';
-@import '@fontsource/dm-mono/latin-500.css';
-:root{font-family:'Vazirmatn',sans-serif;color:#f5f2ff;background:#090c15;font-synthesis:none;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;font-optical-sizing:auto}
-*{box-sizing:border-box}html,body,#root{margin:0;min-width:320px;min-height:100%;height:100%;width:100%}body{overflow:hidden}button,textarea,input{font:inherit}button{cursor:pointer}::selection{background:#a78bff66;color:#fff}
+@import "@fontsource/vazirmatn/arabic-400.css";
+@import "@fontsource/vazirmatn/arabic-500.css";
+@import "@fontsource/vazirmatn/arabic-600.css";
+@import "@fontsource/vazirmatn/arabic-700.css";
+@import "@fontsource/vazirmatn/latin-400.css";
+@import "@fontsource/vazirmatn/latin-500.css";
+@import "@fontsource/vazirmatn/latin-600.css";
+@import "@fontsource/vazirmatn/latin-700.css";
+@import "@fontsource/dm-mono/latin-400.css";
+@import "@fontsource/dm-mono/latin-500.css";
+
+:root {
+  font-family: "Vazirmatn", sans-serif;
+  color: #f4f3fb;
+  background: #0b0d14;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  color-scheme: dark;
+}
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 320px;
+  min-height: 100%;
+}
+body {
+  overflow: hidden;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+::selection {
+  background: #a78bfa70;
+  color: #fff;
+}
+a {
+  color: inherit;
+}
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid #b7a2ff;
+  outline-offset: 3px;
+}
+button {
+  touch-action: manipulation;
+}
+svg {
+  flex-shrink: 0;
+}
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-thumb {
+  background: #2b2e42;
+  border-radius: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}

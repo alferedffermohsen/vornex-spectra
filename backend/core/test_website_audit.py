@@ -11,7 +11,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from playwright.sync_api import Error as PlaywrightError
-from core.models import Prospect, ProspectEvidence, ProspectFinding, WebsiteAudit
+from core.models import WebsiteAudit
 from core.website_audit import (
     WebsiteAuditError, build_findings, inspect_website, inspect_website_crawl, validate_target_url,
     _load_robots_policy, _robots_allows, _parse_sitemap_document, _discover_sitemap_urls, _parse_robots_rules,
@@ -359,9 +359,6 @@ class WebsiteCrawlTests(TestCase):
 
 @override_settings(DEBUG=True)
 class WebsiteAuditAPITests(TestCase):
-    def setUp(self):
-        self.prospect = Prospect.objects.create(company_name="Audit QA Prospect", website="https://example.com/")
-
     def test_audit_history_is_owner_scoped(self):
         own = WebsiteAudit.objects.create(
             owner=None, submitted_url="https://example.com/own",
@@ -431,7 +428,7 @@ class WebsiteAuditAPITests(TestCase):
 
     @override_settings(MEDIA_ROOT=tempfile.gettempdir())
     @patch("core.website_views.inspect_website")
-    def test_audit_persists_result_screenshot_and_prospect_evidence(self, inspect):
+    def test_audit_persists_result_screenshot_and_findings(self, inspect):
         observed = datetime(2026, 12, 13, tzinfo=dt_timezone.utc).isoformat()
         inspect.return_value = {
             "result": {
@@ -450,18 +447,14 @@ class WebsiteAuditAPITests(TestCase):
             "screenshot": bytes.fromhex("ffd8ff") + b"test-image-bytes",
         }
         response = self.client.post("/api/audits/", data=json.dumps({
-            "url": "https://93.184.216.34/", "prospect_id": str(self.prospect.id),
+            "url": "https://93.184.216.34/",
         }), content_type="application/json")
         self.assertEqual(response.status_code, 201, response.content)
         audit = WebsiteAudit.objects.get()
         self.assertEqual(audit.status, WebsiteAudit.Status.COMPLETED)
         self.assertTrue(audit.screenshot)
-        self.assertEqual(self.prospect.evidence.count(), 1)
-        self.assertEqual(self.prospect.findings.count(), 1)
-        self.assertEqual(self.prospect.findings.first().evidence_id, self.prospect.evidence.first().id)
-        prospect_detail = self.client.get(f"/api/prospects/{self.prospect.id}/")
-        self.assertEqual(len(prospect_detail.json()["website_audits"]), 1)
-        self.assertEqual(prospect_detail.json()["website_audits"][0]["id"], str(audit.id))
+        self.assertEqual(audit.result["findings"][0]["title"], "Example finding")
+        self.assertNotIn("prospect_id", response.json())
         screenshot_path = audit.screenshot.path
         screenshot_response = self.client.get(f"/api/audits/{audit.id}/screenshot/")
         self.assertEqual(screenshot_response.status_code, 200)
@@ -475,9 +468,9 @@ class WebsiteAuditAPITests(TestCase):
 
     @patch(
         "core.website_views._start_audit_worker",
-        side_effect=lambda audit_id, url, max_pages, prospect_id=None: __import__(
+        side_effect=lambda audit_id, url, max_pages: __import__(
             "core.website_views", fromlist=["_run_website_audit"]
-        )._run_website_audit(audit_id, url, max_pages, prospect_id),
+        )._run_website_audit(audit_id, url, max_pages),
     )
     @patch("core.website_views.inspect_website_crawl")
     def test_crawl_api_persists_aggregate_and_evidence(self, inspect, start_worker):
@@ -493,17 +486,17 @@ class WebsiteAuditAPITests(TestCase):
             "screenshot": b"crawl-image",
         }
         response = self.client.post("/api/audits/crawl/", data=json.dumps({
-            "url": "https://93.184.216.34/", "prospect_id": str(self.prospect.id), "max_pages": 4,
+            "url": "https://93.184.216.34/", "max_pages": 4,
         }), content_type="application/json")
         self.assertEqual(response.status_code, 202, response.content)
         audit = WebsiteAudit.objects.get()
         self.assertEqual(audit.status, WebsiteAudit.Status.COMPLETED)
         self.assertEqual(audit.progress["percent"], 86)
         self.assertEqual(audit.result["crawl"]["pages_inspected"], 2)
-        self.assertEqual(self.prospect.evidence.count(), 1)
-        self.assertEqual(self.prospect.evidence.first().metadata["capture_type"], "playwright_same_host_crawl")
+        self.assertEqual(audit.result["crawl"]["pages_inspected"], 2)
+        self.assertNotIn("prospect_id", response.json())
 
-    @patch("core.website_views._start_audit_worker", side_effect=lambda audit_id, url, max_pages, prospect_id=None: __import__("core.website_views", fromlist=["_run_website_audit"])._run_website_audit(audit_id, url, max_pages, prospect_id))
+    @patch("core.website_views._start_audit_worker", side_effect=lambda audit_id, url, max_pages: __import__("core.website_views", fromlist=["_run_website_audit"])._run_website_audit(audit_id, url, max_pages))
     @patch("core.website_views.inspect_website_crawl", side_effect=RuntimeError("internal fixture failure"))
     def test_crawl_worker_persists_the_internal_error_code(self, inspect, start_worker):
         response = self.client.post("/api/audits/crawl/", data=json.dumps({"url": "https://93.184.216.34/", "max_pages": 4}), content_type="application/json")
@@ -554,12 +547,10 @@ class WebsiteAuditAPITests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(WebsiteAudit.objects.count(), 0)
 
-    def test_prospect_id_must_belong_to_current_owner_scope(self):
-        response = self.client.post("/api/audits/", data=json.dumps({
-            "url": "https://93.184.216.34/", "prospect_id": "00000000-0000-0000-0000-000000000001",
-        }), content_type="application/json")
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(WebsiteAudit.objects.count(), 0)
+    def test_removed_crm_routes_are_not_available(self):
+        for path in ("/api/prospects/", "/api/strategy-memory/", "/api/analytics/outcomes/"):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 404)
 
 
 class RobotsAndSitemapTests(TestCase):

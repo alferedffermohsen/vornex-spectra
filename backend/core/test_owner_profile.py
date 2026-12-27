@@ -101,6 +101,39 @@ class OwnerProfileApiTests(TestCase):
         self.assertNotEqual(other_profile.json()["positioning"], "Private owner positioning")
         self.assertEqual(OwnerProfile.objects.filter(owner=self.other).count(), 0)
 
+    def test_personalization_saves_private_context_and_can_disable_memory(self):
+        payload = {"display_name": "محسن", "about": "من برنامه‌نویس هستم.", "goals": "یک ابزار بهتر بسازم", "preferences": "کوتاه و فارسی", "personal_notes": ["یادداشت اول", "یادداشت دوم"], "memory_enabled": False, "confirm_profile": True}
+        response = self.client.put("/api/personalization/", data=json.dumps(payload), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["display_name"], "محسن")
+        self.assertEqual(data["personal_notes"], payload["personal_notes"])
+        self.assertFalse(data["memory_enabled"])
+        self.assertTrue(data["confirmed"])
+        self.client.force_login(self.other)
+        self.assertEqual(self.client.get("/api/personalization/").json()["personal_notes"], [])
+
+    def test_personalization_rejects_invalid_notes_and_memory_toggle(self):
+        for payload in ({"personal_notes": [12]}, {"personal_notes": ["x" * 4001]}, {"memory_enabled": "yes"}, {"about": "x" * 4001}):
+            with self.subTest(payload=payload):
+                response = self.client.patch("/api/personalization/", data=json.dumps(payload), content_type="application/json")
+                self.assertEqual(response.status_code, 400)
+
+    def test_personalization_context_is_owner_scoped_and_respects_toggle(self):
+        from types import SimpleNamespace
+        from core.ai.views import _system_instruction_for
+        OwnerProfile.objects.create(owner=self.owner, display_name="محسن", goals="هدف خصوصی", personal_notes=["یادداشت خصوصی"], confirmed_at=None)
+        request = SimpleNamespace(user=self.owner)
+        instruction = _system_instruction_for(request)
+        self.assertIn("محسن", instruction)
+        self.assertIn("یادداشت خصوصی", instruction)
+        self.assertNotIn("confirmed_services", instruction)
+        self.assertNotIn("یادداشت خصوصی", _system_instruction_for(SimpleNamespace(user=self.other)))
+        profile = OwnerProfile.objects.get(owner=self.owner)
+        profile.memory_enabled = False
+        profile.save(update_fields=["memory_enabled"])
+        self.assertNotIn("یادداشت خصوصی", _system_instruction_for(request))
+
     @override_settings(DEBUG=False)
     def test_authentication_is_required_even_in_local_development(self):
         self.client.logout()
