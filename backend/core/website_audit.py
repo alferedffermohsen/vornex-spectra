@@ -526,6 +526,18 @@ def _inspect_static(target, timeout_ms, cancel_check=None):
     }, "screenshot": None, "mobile_screenshot": None}
 
 
+def _static_fallback(target, timeout_ms, cancel_check, browser_error):
+    if cancel_check:
+        cancel_check()
+    try:
+        return _inspect_static(target, timeout_ms, cancel_check)
+    except WebsiteAuditError:
+        raise
+    except Exception as exc:
+        logger.exception("Website static fallback failed (%s).", type(exc).__name__)
+        raise WebsiteAuditError("inspection_failed", "بررسی مرورگر و HTML عمومی با خطا مواجه شد؛ دوباره تلاش کن.", 502) from browser_error
+
+
 def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_check=None):
     target = validate_target_url(raw_url)
     if cancel_check:
@@ -552,8 +564,6 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                 except PlaywrightError as fallback_exc:
                     if cancel_check:
                         cancel_check()
-                    if _browser_unavailable(fallback_exc):
-                        return _inspect_static(target, timeout_ms, cancel_check)
                     raise fallback_exc from exc
             context = browser.new_context(
                 viewport={"width": 1440, "height": 1000},
@@ -601,9 +611,10 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
             if cancel_check:
                 cancel_check()
             response_status = response.status if response else None
+            raw_headers = response.headers if response else {}
             response_headers = {
-                key.lower(): value for key, value in (response.headers.items() if response else [])
-            }
+                str(key).lower(): str(value) for key, value in raw_headers.items()
+            } if isinstance(raw_headers, dict) else {}
             initial_title = page.title()
             try:
                 initial_body_text = page.locator("body").inner_text(timeout=1500)
@@ -664,10 +675,17 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
               const accessibleName = (el) => text(el.getAttribute('aria-label')) ||
                 text((el.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ')) ||
                 text(el.labels ? [...el.labels].map(label => label.innerText).join(' ') : '') ||
-                text(el.innerText) || text(el.value) || text(el.getAttribute('title')) || text(el.getAttribute('alt'));
-              const safeElementUrl = (el) => { try { const u = new URL(el.href); return u.origin + u.pathname; } catch { return ''; } };
+                text(el.innerText) || (el.namespaceURI === 'http://www.w3.org/2000/svg' ? text(el.textContent) : '') || text(el.value) || text(el.getAttribute('title')) || text(el.getAttribute('alt'));
+              const hrefValue = (el) => el.getAttribute('href') || el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
+              const hasHref = (el) => el.hasAttribute('href') || el.hasAttributeNS('http://www.w3.org/1999/xlink', 'href');
+              const hrefFor = (el) => {
+                const raw = hrefValue(el);
+                if (!raw && !hasHref(el)) return '';
+                try { const u = new URL(raw, document.baseURI); return ['http:', 'https:'].includes(u.protocol) ? u.href : ''; } catch { return ''; }
+              };
+              const safeElementUrl = (el) => { try { const href = hrefFor(el); if (!href) return ''; const u = new URL(href); return u.origin + u.pathname; } catch { return ''; } };
               const elementSelector = (el) => el.id ? el.tagName.toLowerCase() + '#' + el.id :
-                el.className && typeof el.className === 'string' ? el.tagName.toLowerCase() + '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : el.tagName.toLowerCase();
+                el.getAttribute('class') ? el.tagName.toLowerCase() + '.' + el.getAttribute('class').trim().split(/\s+/).slice(0, 2).join('.') : el.tagName.toLowerCase();
               const inputs = [...document.querySelectorAll('input:not([type="hidden"]),select,textarea')];
               const unlabeledInputs = inputs.filter(el => !el.labels?.length && !el.getAttribute('aria-label') && !el.getAttribute('aria-labelledby'));
               const nav = performance.getEntriesByType('navigation')[0];
@@ -679,7 +697,7 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                 if (previousHeadingLevel && level > previousHeadingLevel + 1) skippedHeadingLevels += 1;
                 previousHeadingLevel = level;
               }
-              const links = [...document.querySelectorAll('a[href]')];
+              const links = [...document.querySelectorAll('a')].filter(hasHref);
               const unnamedLinks = links.filter(el => !accessibleName(el) &&
                 ![...el.querySelectorAll('img')].some(img => text(img.getAttribute('alt'))));
               const linksMissingName = unnamedLinks.length;
@@ -690,11 +708,13 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
               let jsonldTypeCount = 0;
               let jsonldBlocksWithoutType = 0;
               const countJsonLdTypes = value => {
-                if (Array.isArray(value)) { for (const item of value) countJsonLdTypes(item); return; }
-                if (!value || typeof value !== 'object') return;
-                if (value['@type']) jsonldTypeCount += 1;
-                for (const item of Object.values(value)) {
-                  if (item && typeof item === 'object') countJsonLdTypes(item);
+                const pending = [value];
+                let visited = 0;
+                while (pending.length && visited++ < 2000) {
+                  const item = pending.pop();
+                  if (!item || typeof item !== 'object') continue;
+                  if (!Array.isArray(item) && item['@type']) jsonldTypeCount += 1;
+                  for (const child of Object.values(item)) if (child && typeof child === 'object') pending.push(child);
                 }
               };
               for (const block of jsonld) {
@@ -799,8 +819,8 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                 images_missing_alt: images.filter(img => !img.hasAttribute('alt')).length,
                 buttons_missing_name: buttons.filter(el => !accessibleName(el)).length,
                 inputs_missing_label: unlabeledInputs.length,
-                links_count: document.querySelectorAll('a[href]').length,
-                link_urls: [...new Set([...document.querySelectorAll('a[href]')].map(a => a.href).filter(href => href.startsWith('http://') || href.startsWith('https://')))].slice(0, 40),
+                links_count: links.length,
+                link_urls: [...new Set(links.map(hrefFor).filter(Boolean))].slice(0, 40),
                 forms_count: document.forms.length,
                 navigation_ms: nav && nav.domContentLoadedEventEnd ? Math.round(nav.domContentLoadedEventEnd) : null,
                 ttfb_ms: nav && nav.responseStart ? Math.round(nav.responseStart) : null,
@@ -814,6 +834,8 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
             }""")
             if cancel_check:
                 cancel_check()
+            if not isinstance(page_data, dict) or not isinstance(page_data.get("title"), str) or not isinstance(page_data.get("description"), str):
+                raise ValueError("Browser returned invalid page data")
             page_data["inspection_mode"] = "browser"
             # Capture screenshots only for the crawl root; subpages still receive structural/mobile metrics.
             screenshot = None
@@ -838,8 +860,13 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                     mobile_screenshot = None
             if cancel_check:
                 cancel_check()
-            page_data["mobile_layout"] = page.evaluate(r"""() => {
+            try:
+                mobile_layout = page.evaluate(r"""() => {
               const width = window.innerWidth;
+              const hrefValue = (el) => el.getAttribute('href') || el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
+              const hasHref = (el) => el.hasAttribute('href') || el.hasAttributeNS('http://www.w3.org/1999/xlink', 'href');
+              const safeElementUrl = (el) => { try { const raw = hrefValue(el); if (!raw && !hasHref(el)) return ''; const u = new URL(raw, document.baseURI); return ['http:', 'https:'].includes(u.protocol) ? u.origin + u.pathname : ''; } catch { return ''; } };
+              const className = (el) => (el.getAttribute('class') || '').trim();
               const visible = [...document.querySelectorAll('body *')].filter(el => {
                 const r = el.getBoundingClientRect();
                 const s = getComputedStyle(el);
@@ -848,8 +875,8 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                   r.bottom > 0 && r.top < window.innerHeight;
               });
               const interactive = visible.filter(el => el.matches(
-                'a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link]'
-              ));
+                'button,input:not([type=hidden]),select,textarea,[role=button],[role=link]'
+              ) || (el.localName === 'a' && hasHref(el)));
               const smallTargets = interactive.filter(el => {
                 const r = el.getBoundingClientRect();
                 return r.width < 32 || r.height < 32;
@@ -859,8 +886,8 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                 return r.right > width + 8 || r.left < -8;
               }).slice(0, 12).map(el => ({
                 tag: el.tagName.toLowerCase(),
-                selector: el.id ? '#' + el.id : el.className && typeof el.className === 'string'
-                  ? el.tagName.toLowerCase() + '.' + el.className.trim().split(/\\s+/).slice(0,2).join('.')
+                selector: el.id ? '#' + el.id : className(el)
+                  ? el.tagName.toLowerCase() + '.' + className(el).split(/\s+/).slice(0,2).join('.')
                   : el.tagName.toLowerCase(),
                 left: Math.round(el.getBoundingClientRect().left),
                 right: Math.round(el.getBoundingClientRect().right),
@@ -879,14 +906,23 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
                 small_tap_target_count: smallTargets.length,
                 small_tap_targets: smallTargets.slice(0, 12).map(el => ({
                   tag: el.tagName.toLowerCase(),
-                  selector: el.id ? el.tagName.toLowerCase() + '#' + el.id : el.className && typeof el.className === 'string' ? el.tagName.toLowerCase() + '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : el.tagName.toLowerCase(),
-                  text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 70),
-                  href: el.href ? (() => { try { const u = new URL(el.href); return u.origin + u.pathname; } catch { return ''; } })() : '',
+                  selector: el.id ? el.tagName.toLowerCase() + '#' + el.id : className(el) ? el.tagName.toLowerCase() + '.' + className(el).split(/\s+/).slice(0, 2).join('.') : el.tagName.toLowerCase(),
+                  text: (el.innerText || (el.namespaceURI === 'http://www.w3.org/2000/svg' ? el.textContent : '') || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 70),
+                  href: safeElementUrl(el),
                   width: Math.round(el.getBoundingClientRect().width), height: Math.round(el.getBoundingClientRect().height)
                 })),
                 overflow_elements: overflowers
               };
             }""")
+                if isinstance(mobile_layout, dict):
+                    page_data["mobile_layout"] = mobile_layout
+                else:
+                    page_data["mobile_layout_unavailable"] = True
+            except Exception as exc:
+                if cancel_check:
+                    cancel_check()
+                logger.warning("Mobile layout sampling failed for %s (%s).", page.url, type(exc).__name__)
+                page_data["mobile_layout_unavailable"] = True
             if cancel_check:
                 cancel_check()
             page.set_viewport_size({"width": 1440, "height": 1000})
@@ -931,16 +967,13 @@ def inspect_website(raw_url, timeout_ms=20000, capture_screenshots=True, cancel_
     except PlaywrightError as exc:
         if cancel_check:
             cancel_check()
-        message = str(exc).lower()
-        if _browser_unavailable(exc) or any(value in message for value in ("net::", "timeout", "navigation", "execution context", "target closed", "syntaxerror", "referenceerror", "typeerror", "evaluation failed")):
-            if any(value in message for value in ("syntaxerror", "referenceerror", "typeerror", "evaluation failed")):
-                logger.warning("Website browser DOM evaluation failed; trying public HTML (%s).", type(exc).__name__)
-            return _inspect_static(target, timeout_ms, cancel_check)
-        logger.warning("Website browser inspection failed (%s).", type(exc).__name__)
-        raise WebsiteAuditError("browser_inspection_failed", "مرورگر نتوانست بررسی صفحه را کامل کند.", 502) from exc
+        logger.warning("Website browser inspection failed; trying public HTML (%s, unavailable=%s).", type(exc).__name__, _browser_unavailable(exc))
+        return _static_fallback(target, timeout_ms, cancel_check, exc)
     except Exception as exc:
-        logger.exception("Website inspection failed unexpectedly (%s).", type(exc).__name__)
-        raise WebsiteAuditError("inspection_failed", "The website inspection failed unexpectedly.", 502) from exc
+        if cancel_check:
+            cancel_check()
+        logger.exception("Website browser inspection failed unexpectedly; trying public HTML (%s).", type(exc).__name__)
+        return _static_fallback(target, timeout_ms, cancel_check, exc)
     finally:
         if browser is not None:
             try:

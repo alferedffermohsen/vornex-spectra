@@ -141,12 +141,21 @@ class PageParser(HTMLParser):
             try:
                 parsed = json.loads(item)
                 def has_type(value):
-                    if isinstance(value, list):
-                        return any(has_type(child) for child in value)
-                    return isinstance(value, dict) and (bool(value.get("@type")) or any(has_type(child) for child in value.values()))
+                    pending = [value]
+                    visited = 0
+                    while pending and visited < 2000:
+                        current = pending.pop()
+                        visited += 1
+                        if isinstance(current, dict):
+                            if current.get("@type"):
+                                return True
+                            pending.extend(current.values())
+                        elif isinstance(current, list):
+                            pending.extend(current)
+                    return False
                 if not has_type(parsed):
                     jsonld_without_type += 1
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 jsonld_invalid += 1
         summary = {
             "headings": [text[:160] for _, text in headings[:15]],
